@@ -33,20 +33,22 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 FALLBACK_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
 ]
+MODEL_TIMEOUT_SECONDS = 12.0
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
 VOICE_MALE = "ko-KR-InJoonNeural"
-COOLDOWN_SECONDS = 4.0
+COOLDOWN_SECONDS = 3.0
 KST = timezone(timedelta(hours=9))
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -73,7 +75,7 @@ class TopikQuiz(BaseModel):
 
 EXPLAIN_PROMPT = """
 You are a sharp, friendly Korean-to-Uzbek language tutor for intermediate learners (SNU 2B–3A level).
-Analyze the user's Korean text or screenshot and reply clearly in natural, grammatically accurate, modern Uzbek (avoid awkward or invented Uzbek words):
+Analyze the user's Korean text or screenshot and reply clearly in natural, grammatically accurate, modern Uzbek:
 
 1. **Tarjima:** Natural Uzbek translation of the Korean text.
 2. **Grammatika va Iboralar:** Break down key intermediate grammar patterns (e.g., -거든요, -는 바람에, -다 보면, -티가 나다) and real-life nuances.
@@ -139,6 +141,14 @@ def to_safe_html(text: str) -> str:
     return escaped.strip()
 
 
+async def safe_edit_html(message, raw_text: str) -> None:
+    formatted = to_safe_html(raw_text)[:4000]
+    try:
+        await message.edit_text(formatted, parse_mode=ParseMode.HTML)
+    except Exception:
+        await message.edit_text(raw_text[:4000])
+
+
 async def generate_with_fallback(
     contents,
     system_instruction: str,
@@ -158,14 +168,17 @@ async def generate_with_fallback(
 
     for model_name in FALLBACK_MODELS:
         try:
-            return await client.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config,
+            return await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout=MODEL_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             last_err = exc
-            logger.warning("Model %s failed, switching fallback: %s", model_name, exc)
+            logger.warning("Model %s skipped (%s), trying next...", model_name, type(exc).__name__)
 
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
@@ -226,9 +239,7 @@ async def build_morning_podcast() -> tuple[str, str]:
     )
     podcast = MorningPodcast.model_validate_json(res.text)
     mp3_path = await synthesize_podcast_mp3(podcast.dialogue)
-    caption = to_safe_html(
-        f"🎧 **Kunlik Koreyscha Podkast: {podcast.title_uz}**\n\n{podcast.transcript_and_vocab_uz}"
-    )[:4000]
+    caption = f"🎧 **Kunlik Koreyscha Podkast: {podcast.title_uz}**\n\n{podcast.transcript_and_vocab_uz}"
     return mp3_path, caption
 
 
@@ -279,6 +290,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         with open(mp3_path, "rb") as f:
             audio_bytes = f.read()
 
+        formatted_caption = to_safe_html(caption)[:4000]
         for chat_id in subscribers:
             try:
                 await context.bot.send_audio(
@@ -289,7 +301,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 )
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text=caption,
+                    text=formatted_caption,
                     parse_mode=ParseMode.HTML,
                 )
                 await send_quiz_to_chat(context.bot, chat_id, quiz)
@@ -349,7 +361,7 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 audio=audio_file,
                 title="Korean Dialogue Podcast",
             )
-        await status.edit_text(caption, parse_mode=ParseMode.HTML)
+        await safe_edit_html(status, caption)
     except Exception as exc:
         logger.exception("Podcast command failed")
         await status.edit_text(f"Xatolik yuz berdi: {exc}")
@@ -401,7 +413,7 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         )
 
         explanation, tts_text = parse_reply_and_tts(response.text or "")
-        await status_msg.edit_text(to_safe_html(explanation)[:4000], parse_mode=ParseMode.HTML)
+        await safe_edit_html(status_msg, explanation)
 
         if tts_text:
             audio_path = await synthesize_korean(tts_text)
@@ -442,7 +454,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
 
         feedback, tts_text = parse_reply_and_tts(response.text or "")
-        await status_msg.edit_text(to_safe_html(feedback)[:4000], parse_mode=ParseMode.HTML)
+        await safe_edit_html(status_msg, feedback)
 
         if tts_text:
             audio_path = await synthesize_korean(tts_text)
