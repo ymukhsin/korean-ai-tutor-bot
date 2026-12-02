@@ -68,15 +68,17 @@ EmotionType = Literal["excited", "surprised", "curious", "empathetic", "casual"]
 
 class DialogueExchange(BaseModel):
     injoon_korean: str
+    injoon_uzbek: str
     injoon_emotion: EmotionType
     sunhi_korean: str
+    sunhi_uzbek: str
     sunhi_emotion: EmotionType
 
 
 class MorningPodcast(BaseModel):
     title_uz: str
     exchanges: list[DialogueExchange]
-    transcript_and_vocab_uz: str
+    key_vocab_uz: list[str]
 
 
 class TopikQuiz(BaseModel):
@@ -204,8 +206,17 @@ async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
     return tmp.name
 
 
+async def _render_tts_bytes(text: str, voice: str, rate: str, pitch: str) -> bytes:
+    buf = io.BytesIO()
+    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    return buf.getvalue()
+
+
 async def synthesize_podcast_mp3(exchanges: list[DialogueExchange]) -> str:
-    audio_buf = io.BytesIO()
+    tasks = []
     for idx, turn in enumerate(exchanges, start=1):
         turns = (
             ("InJoon", turn.injoon_korean, turn.injoon_emotion, VOICE_MALE),
@@ -221,20 +232,44 @@ async def synthesize_podcast_mp3(exchanges: list[DialogueExchange]) -> str:
             logger.info(
                 "Podcast turn %d [%s | %s]: %s", idx, speaker_label, emotion, clean_line
             )
-            communicate = edge_tts.Communicate(
-                clean_line, voice, rate=rate, pitch=pitch
-            )
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    audio_buf.write(chunk["data"])
+            tasks.append(_render_tts_bytes(clean_line, voice, rate, pitch))
 
-    if audio_buf.getbuffer().nbytes == 0:
+    chunks = await asyncio.gather(*tasks)
+    audio_data = b"".join(chunks)
+    if not audio_data:
         raise ValueError("Podkast audiosi yaratilmadi.")
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    tmp.write(audio_buf.getvalue())
+    tmp.write(audio_data)
     tmp.close()
     return tmp.name
+
+
+def format_podcast_html(podcast: MorningPodcast) -> str:
+    lines = [f"🎧 <b>Kunlik Koreyscha Podkast: {html.escape(podcast.title_uz)}</b>\n"]
+    for turn in podcast.exchanges:
+        ij_kr = re.sub(r"^(InJoon|인준)\s*:\s*", "", turn.injoon_korean.strip(), flags=re.I)
+        ij_uz = re.sub(r"^(InJoon|Injun)\s*:\s*", "", turn.injoon_uzbek.strip(), flags=re.I)
+        sh_kr = re.sub(r"^(SunHi|선희)\s*:\s*", "", turn.sunhi_korean.strip(), flags=re.I)
+        sh_uz = re.sub(r"^(SunHi|Sunhi)\s*:\s*", "", turn.sunhi_uzbek.strip(), flags=re.I)
+
+        if ij_kr:
+            lines.append(
+                f"👨 <b>InJoon:</b> {html.escape(ij_kr)}\n"
+                f"<i>{html.escape(ij_uz)}</i>\n"
+            )
+        if sh_kr:
+            lines.append(
+                f"👩 <b>SunHi:</b> {html.escape(sh_kr)}\n"
+                f"<i>{html.escape(sh_uz)}</i>\n"
+            )
+
+    if podcast.key_vocab_uz:
+        lines.append("📚 <b>Yangi so'zlar va iboralar:</b>")
+        for item in podcast.key_vocab_uz[:5]:
+            lines.append(f"• {html.escape(item.strip())}")
+
+    return "\n".join(lines).strip()[:4000]
 
 
 def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
@@ -257,8 +292,8 @@ async def build_morning_podcast() -> tuple[str, str]:
         "(e.g., 헐, 진짜?, 와 대박!, 에이~ 설마, 아이고..., 그니까요!) and expressive punctuation (!, ?, ..., ~) "
         "so TTS voices sound emotional and animated. Tag each line's emotion accurately (`excited`, `surprised`, "
         "`curious`, `empathetic`, or `casual`). Use 2–3 natural intermediate grammar patterns. "
-        "Provide an Uzbek title, the exchanges, and a concise Uzbek transcript showing each line "
-        "(Korean + Uzbek translation) followed by 4 key vocabulary words (do not use ### headings or --- dividers)."
+        "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
+        "formatted as `koreyscha — o'zbekcha ma'nosi`."
     )
     res = await generate_with_fallback(
         contents=prompt,
@@ -268,8 +303,8 @@ async def build_morning_podcast() -> tuple[str, str]:
     )
     podcast = MorningPodcast.model_validate_json(res.text)
     mp3_path = await synthesize_podcast_mp3(podcast.exchanges)
-    caption = f"🎧 **Kunlik Koreyscha Podkast: {podcast.title_uz}**\n\n{podcast.transcript_and_vocab_uz}"
-    return mp3_path, caption
+    caption_html = format_podcast_html(podcast)
+    return mp3_path, caption_html
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -313,13 +348,12 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
     mp3_path = None
     try:
-        mp3_path, caption = await build_morning_podcast()
+        mp3_path, caption_html = await build_morning_podcast()
         quiz = await build_topik_quiz()
 
         with open(mp3_path, "rb") as f:
             audio_bytes = f.read()
 
-        formatted_caption = to_safe_html(caption)[:4000]
         for chat_id in subscribers:
             try:
                 await context.bot.send_audio(
@@ -330,7 +364,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 )
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text=formatted_caption,
+                    text=caption_html,
                     parse_mode=ParseMode.HTML,
                 )
                 await send_quiz_to_chat(context.bot, chat_id, quiz)
@@ -384,13 +418,13 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
     mp3_path = None
     try:
-        mp3_path, caption = await build_morning_podcast()
+        mp3_path, caption_html = await build_morning_podcast()
         with open(mp3_path, "rb") as audio_file:
             await update.message.reply_audio(
                 audio=audio_file,
                 title="Korean Dialogue Podcast (InJoon & SunHi)",
             )
-        await safe_edit_html(status, caption)
+        await status.edit_text(caption_html, parse_mode=ParseMode.HTML)
     except Exception as exc:
         logger.exception("Podcast command failed")
         await status.edit_text(f"Xatolik yuz berdi: {exc}")
@@ -508,7 +542,14 @@ def main() -> None:
 
     threading.Thread(target=start_health_server, daemon=True).start()
 
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TELEGRAM_TOKEN)
+        .connect_timeout(15.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .build()
+    )
 
     app.job_queue.run_daily(
         daily_broadcast_job,
