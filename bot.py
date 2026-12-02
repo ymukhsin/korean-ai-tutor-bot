@@ -73,24 +73,29 @@ class TopikQuiz(BaseModel):
 
 EXPLAIN_PROMPT = """
 You are a sharp, friendly Korean-to-Uzbek language tutor for intermediate learners (SNU 2B–3A level).
-Analyze the user's Korean text or screenshot and reply clearly in natural, modern Uzbek:
+Analyze the user's Korean text or screenshot and reply clearly in natural, grammatically accurate, modern Uzbek (avoid awkward or invented Uzbek words):
 
 1. **Tarjima:** Natural Uzbek translation of the Korean text.
 2. **Grammatika va Iboralar:** Break down key intermediate grammar patterns (e.g., -거든요, -는 바람에, -다 보면, -티가 나다) and real-life nuances.
 3. **Yangi So'zlar:** List 3–5 useful Korean words/expressions from the text with Uzbek meanings.
 
-At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the clean Korean sentence(s) to pronounce aloud (no Uzbek, no markdown, no labels).
+Formatting rules:
+- Do NOT use `###` headings or `---` divider lines.
+- Keep it clean, concise, and easy to read on a phone screen.
+- At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the clean Korean sentence(s) to pronounce aloud (no Uzbek, no markdown, no labels).
 """
 
 VOICE_COACH_PROMPT = """
-You are a supportive Korean speaking coach explaining in natural, modern Uzbek.
+You are a supportive Korean speaking coach explaining in natural, grammatically accurate, modern Uzbek.
 Listen carefully to the user's Korean voice message and provide:
 
 1. **Siz aytgan gap (Transkripsiya):** Write down exactly what you heard in Korean.
 2. **Tahlil va Maslahat:** In Uzbek, point out any grammar/particle mistakes, awkward phrasing, or pronunciation slips—and praise what sounded natural.
 3. **Tabiiy koreyscha variant:** Rewrite what they wanted to express the way a 20-something native Korean speaker would naturally say it in daily life.
 
-At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the natural native Korean rewrite so the user can listen and shadow it (no Uzbek, no markdown).
+Formatting rules:
+- Do NOT use `###` headings or `---` divider lines.
+- At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the natural native Korean rewrite so the user can listen and shadow it (no Uzbek, no markdown).
 """
 
 
@@ -122,8 +127,16 @@ def check_cooldown(user_id: int) -> float:
 
 
 def to_safe_html(text: str) -> str:
-    escaped = html.escape(text)
-    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    cleaned = re.sub(r"(?m)^\s*---+\s*$", "", text)
+    escaped = html.escape(cleaned)
+    escaped = re.sub(r"(?m)^#{1,4}\s+(.+)$", r"<b>\1</b>", escaped)
+    escaped = re.sub(r'(?m)^&gt;\s*["“]?(.+?)["”]?\s*$', r"<i>“\1”</i>", escaped)
+    escaped = re.sub(r"(?m)^(\s*)[\*\-]\s+", r"\1• ", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", escaped)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(r"\n{3,}", "\n\n", escaped)
+    return escaped.strip()
 
 
 async def generate_with_fallback(
@@ -144,19 +157,15 @@ async def generate_with_fallback(
     last_err = None
 
     for model_name in FALLBACK_MODELS:
-        for attempt in range(2):
-            try:
-                return await client.aio.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                )
-            except Exception as exc:
-                last_err = exc
-                logger.warning(
-                    "Model %s attempt %d failed: %s", model_name, attempt + 1, exc
-                )
-                await asyncio.sleep(1.2)
+        try:
+            return await client.aio.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Model %s failed, switching fallback: %s", model_name, exc)
 
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
@@ -181,6 +190,9 @@ async def synthesize_podcast_mp3(dialogue: list[DialogueLine]) -> str:
             if chunk["type"] == "audio":
                 audio_buf.write(chunk["data"])
 
+    if audio_buf.getbuffer().nbytes == 0:
+        raise ValueError("Podkast audiosi yaratilmadi.")
+
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.write(audio_buf.getvalue())
     tmp.close()
@@ -203,11 +215,12 @@ async def build_morning_podcast() -> tuple[str, str]:
         "Create a realistic, engaging 6-to-8 line Korean conversation between two 20-something friends "
         "(InJoon and SunHi) at an SNU 2B–3A level about everyday life in Korea (cafe, university, weather, "
         "part-time work, weekend plans, or culture). Use 2–3 natural intermediate grammar patterns. "
-        "Provide an Uzbek title, the Korean dialogue lines, and a concise Uzbek transcript with 4 key vocabulary words."
+        "Provide an Uzbek title, the Korean dialogue lines, and a concise Uzbek transcript with 4 key vocabulary words "
+        "(do not use ### headings or --- dividers)."
     )
     res = await generate_with_fallback(
         contents=prompt,
-        system_instruction="You are a Korean curriculum creator for Uzbek learners.",
+        system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
         response_schema=MorningPodcast,
         temperature=0.7,
     )
@@ -224,7 +237,7 @@ async def build_topik_quiz() -> TopikQuiz:
         "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
         "testing Korean vocabulary, grammar nuance, or short-passage comprehension. "
         "Provide 4 concise Korean options (each under 80 characters), the 0-based correct_index, "
-        "and a clear Uzbek explanation under 180 characters explaining why the answer is right."
+        "and a clear, natural Uzbek explanation under 180 characters explaining why the answer is right."
     )
     res = await generate_with_fallback(
         contents=prompt,
@@ -236,7 +249,9 @@ async def build_topik_quiz() -> TopikQuiz:
 
 
 async def send_quiz_to_chat(bot, chat_id: int, quiz: TopikQuiz) -> None:
-    options = [opt.strip()[:100] for opt in quiz.options[:4]]
+    options = [opt.strip()[:100] for opt in quiz.options if opt.strip()][:4]
+    if len(options) < 2:
+        raise ValueError("TOPIK savoli variantlari yetarli emas.")
     correct_id = max(0, min(quiz.correct_index, len(options) - 1))
     await bot.send_poll(
         chat_id=chat_id,
@@ -454,7 +469,6 @@ def main() -> None:
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
-    # Schedule daily 08:30 KST morning podcast + TOPIK quiz poll for all subscribers
     app.job_queue.run_daily(
         daily_broadcast_job,
         time=dt_time(hour=8, minute=30, tzinfo=KST),
