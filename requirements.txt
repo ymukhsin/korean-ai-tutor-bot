@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue]==21.10
+google-genai>=1.0.0
+edge-tts>=7.0.0
+psycopg[binary]>=3.2.0
+python-dotenv>=1.0.0

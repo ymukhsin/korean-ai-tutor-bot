@@ -1,0 +1,479 @@
+import asyncio
+from datetime import time as dt_time, timedelta, timezone
+import html
+import io
+import logging
+import os
+import re
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import edge_tts
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from db import get_active_subscribers, init_db, set_subscription, upsert_subscriber
+
+load_dotenv()
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+]
+
+VOICE_FEMALE = "ko-KR-SunHiNeural"
+VOICE_MALE = "ko-KR-InJoonNeural"
+COOLDOWN_SECONDS = 4.0
+KST = timezone(timedelta(hours=9))
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+user_last_request: dict[int, float] = {}
+
+
+class DialogueLine(BaseModel):
+    speaker: str  # "InJoon" or "SunHi"
+    korean: str
+
+
+class MorningPodcast(BaseModel):
+    title_uz: str
+    dialogue: list[DialogueLine]
+    transcript_and_vocab_uz: str
+
+
+class TopikQuiz(BaseModel):
+    question: str
+    options: list[str]
+    correct_index: int
+    explanation_uz: str
+
+
+EXPLAIN_PROMPT = """
+You are a sharp, friendly Korean-to-Uzbek language tutor for intermediate learners (SNU 2B–3A level).
+Analyze the user's Korean text or screenshot and reply clearly in natural, modern Uzbek:
+
+1. **Tarjima:** Natural Uzbek translation of the Korean text.
+2. **Grammatika va Iboralar:** Break down key intermediate grammar patterns (e.g., -거든요, -는 바람에, -다 보면, -티가 나다) and real-life nuances.
+3. **Yangi So'zlar:** List 3–5 useful Korean words/expressions from the text with Uzbek meanings.
+
+At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the clean Korean sentence(s) to pronounce aloud (no Uzbek, no markdown, no labels).
+"""
+
+VOICE_COACH_PROMPT = """
+You are a supportive Korean speaking coach explaining in natural, modern Uzbek.
+Listen carefully to the user's Korean voice message and provide:
+
+1. **Siz aytgan gap (Transkripsiya):** Write down exactly what you heard in Korean.
+2. **Tahlil va Maslahat:** In Uzbek, point out any grammar/particle mistakes, awkward phrasing, or pronunciation slips—and praise what sounded natural.
+3. **Tabiiy koreyscha variant:** Rewrite what they wanted to express the way a 20-something native Korean speaker would naturally say it in daily life.
+
+At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the natural native Korean rewrite so the user can listen and shadow it (no Uzbek, no markdown).
+"""
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    logger.info("Health server listening on port %s", port)
+    server.serve_forever()
+
+
+def check_cooldown(user_id: int) -> float:
+    now = time.monotonic()
+    last = user_last_request.get(user_id, 0.0)
+    remaining = COOLDOWN_SECONDS - (now - last)
+    if remaining > 0:
+        return remaining
+    user_last_request[user_id] = now
+    return 0.0
+
+
+def to_safe_html(text: str) -> str:
+    escaped = html.escape(text)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+
+
+async def generate_with_fallback(
+    contents,
+    system_instruction: str,
+    response_schema=None,
+    temperature: float = 0.35,
+):
+    config_kwargs = {
+        "system_instruction": system_instruction,
+        "temperature": temperature,
+    }
+    if response_schema is not None:
+        config_kwargs["response_mime_type"] = "application/json"
+        config_kwargs["response_schema"] = response_schema
+
+    config = types.GenerateContentConfig(**config_kwargs)
+    last_err = None
+
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(2):
+            try:
+                return await client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "Model %s attempt %d failed: %s", model_name, attempt + 1, exc
+                )
+                await asyncio.sleep(1.2)
+
+    raise RuntimeError(f"Barcha modellar band: {last_err}")
+
+
+async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tmp.close()
+    communicate = edge_tts.Communicate(text.strip(), voice)
+    await communicate.save(tmp.name)
+    return tmp.name
+
+
+async def synthesize_podcast_mp3(dialogue: list[DialogueLine]) -> str:
+    audio_buf = io.BytesIO()
+    for line in dialogue:
+        clean_line = line.korean.strip()
+        if not clean_line:
+            continue
+        voice = VOICE_MALE if "injoon" in line.speaker.lower() else VOICE_FEMALE
+        communicate = edge_tts.Communicate(clean_line, voice)
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_buf.write(chunk["data"])
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tmp.write(audio_buf.getvalue())
+    tmp.close()
+    return tmp.name
+
+
+def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
+    tts_line = ""
+    body_lines = []
+    for line in raw_text.strip().splitlines():
+        if line.strip().startswith("TTS_TEXT:"):
+            tts_line = line.split("TTS_TEXT:", 1)[1].strip()
+        else:
+            body_lines.append(line)
+    return "\n".join(body_lines).strip(), tts_line
+
+
+async def build_morning_podcast() -> tuple[str, str]:
+    prompt = (
+        "Create a realistic, engaging 6-to-8 line Korean conversation between two 20-something friends "
+        "(InJoon and SunHi) at an SNU 2B–3A level about everyday life in Korea (cafe, university, weather, "
+        "part-time work, weekend plans, or culture). Use 2–3 natural intermediate grammar patterns. "
+        "Provide an Uzbek title, the Korean dialogue lines, and a concise Uzbek transcript with 4 key vocabulary words."
+    )
+    res = await generate_with_fallback(
+        contents=prompt,
+        system_instruction="You are a Korean curriculum creator for Uzbek learners.",
+        response_schema=MorningPodcast,
+        temperature=0.7,
+    )
+    podcast = MorningPodcast.model_validate_json(res.text)
+    mp3_path = await synthesize_podcast_mp3(podcast.dialogue)
+    caption = to_safe_html(
+        f"🎧 **Kunlik Koreyscha Podkast: {podcast.title_uz}**\n\n{podcast.transcript_and_vocab_uz}"
+    )[:4000]
+    return mp3_path, caption
+
+
+async def build_topik_quiz() -> TopikQuiz:
+    prompt = (
+        "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
+        "testing Korean vocabulary, grammar nuance, or short-passage comprehension. "
+        "Provide 4 concise Korean options (each under 80 characters), the 0-based correct_index, "
+        "and a clear Uzbek explanation under 180 characters explaining why the answer is right."
+    )
+    res = await generate_with_fallback(
+        contents=prompt,
+        system_instruction="You are a TOPIK II exam item writer.",
+        response_schema=TopikQuiz,
+        temperature=0.7,
+    )
+    return TopikQuiz.model_validate_json(res.text)
+
+
+async def send_quiz_to_chat(bot, chat_id: int, quiz: TopikQuiz) -> None:
+    options = [opt.strip()[:100] for opt in quiz.options[:4]]
+    correct_id = max(0, min(quiz.correct_index, len(options) - 1))
+    await bot.send_poll(
+        chat_id=chat_id,
+        question=f"📝 TOPIK Mashqi:\n{quiz.question}"[:300],
+        options=options,
+        type="quiz",
+        correct_option_id=correct_id,
+        explanation=quiz.explanation_uz.strip()[:200],
+        is_anonymous=True,
+    )
+
+
+async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    subscribers = await asyncio.to_thread(get_active_subscribers)
+    if not subscribers:
+        logger.info("No active subscribers for daily broadcast.")
+        return
+
+    logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
+    mp3_path = None
+    try:
+        mp3_path, caption = await build_morning_podcast()
+        quiz = await build_topik_quiz()
+
+        with open(mp3_path, "rb") as f:
+            audio_bytes = f.read()
+
+        for chat_id in subscribers:
+            try:
+                await context.bot.send_audio(
+                    chat_id=chat_id,
+                    audio=io.BytesIO(audio_bytes),
+                    filename="morning_korean_podcast.mp3",
+                    title="Daily Korean Podcast (SNU 2B-3A)",
+                )
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=caption,
+                    parse_mode=ParseMode.HTML,
+                )
+                await send_quiz_to_chat(context.bot, chat_id, quiz)
+                await asyncio.sleep(0.1)
+            except Exception as user_exc:
+                logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
+    except Exception:
+        logger.exception("Daily broadcast generation failed")
+    finally:
+        if mp3_path and os.path.exists(mp3_path):
+            os.remove(mp3_path)
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
+    msg = (
+        f"Salom, {html.escape(user.first_name or 'do‘stim')}! 👋\n\n"
+        "Men sizning shaxsiy Koreys tili AI murabbiyingizman:\n"
+        "• <b>Matn yoki skrinshot yuboring</b> — o'zbek tilida tarjima, grammatika tahlili va talaffuz audiosini yuboraman.\n"
+        "• <b>Koreyscha ovozli xabar (voice) yuboring</b> — gaplaringizni tekshirib, tabiiy koreyscha variant va audio bilan javob beraman.\n"
+        "• <b>Har kuni ertalab (08:30 KST)</b> — 2 kishilik koreyscha podkast va TOPIK testini avtomatik yuboraman.\n\n"
+        "<b>Buyruqlar:</b>\n"
+        "/podcast — Hoziroq yangi 2 kishilik podkast olish\n"
+        "/quiz — Hoziroq yangi TOPIK test savolini ishlash\n"
+        "/stop — Kunlik xabarlarni to'xtatish | /resume — Qayta yoqish\n\n"
+        "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await asyncio.to_thread(set_subscription, update.effective_chat.id, False)
+    await update.message.reply_text(
+        "Kunlik podkast va testlar to'xtatildi. Qayta yoqish uchun /resume yozing."
+    )
+
+
+async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
+    await update.message.reply_text("Kunlik podkast va testlar qayta yoqildi! 🔥")
+
+
+async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
+    mp3_path = None
+    try:
+        mp3_path, caption = await build_morning_podcast()
+        with open(mp3_path, "rb") as audio_file:
+            await update.message.reply_audio(
+                audio=audio_file,
+                title="Korean Dialogue Podcast",
+            )
+        await status.edit_text(caption, parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        logger.exception("Podcast command failed")
+        await status.edit_text(f"Xatolik yuz berdi: {exc}")
+    finally:
+        if mp3_path and os.path.exists(mp3_path):
+            os.remove(mp3_path)
+
+
+async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    status = await update.message.reply_text("📝 TOPIK savoli tuzilmoqda...")
+    try:
+        quiz = await build_topik_quiz()
+        await send_quiz_to_chat(context.bot, update.effective_chat.id, quiz)
+        await status.delete()
+    except Exception as exc:
+        logger.exception("Quiz command failed")
+        await status.edit_text(f"Xatolik yuz berdi: {exc}")
+
+
+async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    status_msg = await update.message.reply_text("Tahlil qilinmoqda...")
+
+    try:
+        contents = []
+        if update.message.photo:
+            photo = update.message.photo[-1]
+            tg_file = await context.bot.get_file(photo.file_id)
+            img_bytes = bytes(await tg_file.download_as_bytearray())
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+            caption = update.message.caption or "Ushbu rasmdagi koreyscha matnni tahlil qiling."
+            contents.append(caption)
+        elif update.message.text:
+            contents.append(update.message.text)
+
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction=EXPLAIN_PROMPT,
+            temperature=0.3,
+        )
+
+        explanation, tts_text = parse_reply_and_tts(response.text or "")
+        await status_msg.edit_text(to_safe_html(explanation)[:4000], parse_mode=ParseMode.HTML)
+
+        if tts_text:
+            audio_path = await synthesize_korean(tts_text)
+            try:
+                with open(audio_path, "rb") as audio_file:
+                    await update.message.reply_voice(voice=audio_file, caption="Talaffuz (ko-KR)")
+            finally:
+                if os.path.exists(audio_path):
+                    os.remove(audio_path)
+
+    except Exception as exc:
+        logger.exception("Error processing text/photo")
+        await status_msg.edit_text(f"Xatolik yuz berdi: {exc}")
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    status_msg = await update.message.reply_text("Ovozli xabaringiz tinglanmoqda...")
+
+    try:
+        voice = update.message.voice
+        tg_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = bytes(await tg_file.download_as_bytearray())
+
+        contents = [
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+            "Foydalanuvchining koreyscha nutqini tahlil qiling va tabiiy koreyscha variantni bering.",
+        ]
+
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction=VOICE_COACH_PROMPT,
+            temperature=0.3,
+        )
+
+        feedback, tts_text = parse_reply_and_tts(response.text or "")
+        await status_msg.edit_text(to_safe_html(feedback)[:4000], parse_mode=ParseMode.HTML)
+
+        if tts_text:
+            audio_path = await synthesize_korean(tts_text)
+            try:
+                with open(audio_path, "rb") as audio_file:
+                    await update.message.reply_voice(
+                        voice=audio_file,
+                        caption="Tabiiy talaffuz (Shadowing uchun)",
+                    )
+            finally:
+                if os.path.exists(audio_path):
+                    os.remove(audio_path)
+
+    except Exception as exc:
+        logger.exception("Error processing voice message")
+        await status_msg.edit_text(f"Ovozni tahlil qilishda xatolik: {exc}")
+
+
+def main() -> None:
+    init_db()
+    logger.info("Neon database initialized.")
+
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    # Schedule daily 08:30 KST morning podcast + TOPIK quiz poll for all subscribers
+    app.job_queue.run_daily(
+        daily_broadcast_job,
+        time=dt_time(hour=8, minute=30, tzinfo=KST),
+        name="morning_korean_drop",
+    )
+
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("stop", stop_cmd))
+    app.add_handler(CommandHandler("resume", resume_cmd))
+    app.add_handler(CommandHandler("podcast", podcast_cmd))
+    app.add_handler(CommandHandler("quiz", quiz_cmd))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(
+        MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
+    )
+
+    logger.info("HaruSori bot polling started.")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
