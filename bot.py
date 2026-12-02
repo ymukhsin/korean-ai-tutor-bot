@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Literal
 
 import edge_tts
 from dotenv import load_dotenv
@@ -51,13 +52,25 @@ VOICE_MALE = "ko-KR-InJoonNeural"
 COOLDOWN_SECONDS = 3.0
 KST = timezone(timedelta(hours=9))
 
+EMOTION_PROSODY: dict[str, tuple[str, str]] = {
+    "excited": ("+7%", "+5Hz"),
+    "surprised": ("+5%", "+7Hz"),
+    "curious": ("+2%", "+4Hz"),
+    "empathetic": ("-5%", "-3Hz"),
+    "casual": ("+1%", "+1Hz"),
+}
+
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
+
+EmotionType = Literal["excited", "surprised", "curious", "empathetic", "casual"]
 
 
 class DialogueExchange(BaseModel):
     injoon_korean: str
+    injoon_emotion: EmotionType
     sunhi_korean: str
+    sunhi_emotion: EmotionType
 
 
 class MorningPodcast(BaseModel):
@@ -186,7 +199,7 @@ async def generate_with_fallback(
 async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
-    communicate = edge_tts.Communicate(text.strip(), voice)
+    communicate = edge_tts.Communicate(text.strip(), voice, rate="+2%", pitch="+2Hz")
     await communicate.save(tmp.name)
     return tmp.name
 
@@ -194,17 +207,23 @@ async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
 async def synthesize_podcast_mp3(exchanges: list[DialogueExchange]) -> str:
     audio_buf = io.BytesIO()
     for idx, turn in enumerate(exchanges, start=1):
-        for speaker_label, raw_line, voice in (
-            ("InJoon", turn.injoon_korean, VOICE_MALE),
-            ("SunHi", turn.sunhi_korean, VOICE_FEMALE),
-        ):
+        turns = (
+            ("InJoon", turn.injoon_korean, turn.injoon_emotion, VOICE_MALE),
+            ("SunHi", turn.sunhi_korean, turn.sunhi_emotion, VOICE_FEMALE),
+        )
+        for speaker_label, raw_line, emotion, voice in turns:
             clean_line = re.sub(
                 r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", raw_line.strip(), flags=re.I
             )
             if not clean_line:
                 continue
-            logger.info("Podcast turn %d [%s]: %s", idx, speaker_label, clean_line)
-            communicate = edge_tts.Communicate(clean_line, voice)
+            rate, pitch = EMOTION_PROSODY.get(emotion, ("+0%", "+0Hz"))
+            logger.info(
+                "Podcast turn %d [%s | %s]: %s", idx, speaker_label, emotion, clean_line
+            )
+            communicate = edge_tts.Communicate(
+                clean_line, voice, rate=rate, pitch=pitch
+            )
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     audio_buf.write(chunk["data"])
@@ -231,10 +250,13 @@ def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
 
 async def build_morning_podcast() -> tuple[str, str]:
     prompt = (
-        "Create a realistic, engaging 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something friends: "
-        "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea (cafe, university, weather, "
-        "part-time work, weekend plans, or culture). Each exchange has one line from InJoon (`injoon_korean`) followed by "
-        "SunHi's reply (`sunhi_korean`). Use 2–3 natural intermediate grammar patterns. "
+        "Create a lively, expressive, emotional 3-to-4 exchange (6-to-8 line) Korean conversation between two "
+        "20-something close friends: InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
+        "(cafe mishaps, exam stress, part-time work stories, weekend plans, or funny situations). "
+        "Make it sound like real spoken Korean—NOT stiff textbook reading! Use natural reactions and fillers "
+        "(e.g., 헐, 진짜?, 와 대박!, 에이~ 설마, 아이고..., 그니까요!) and expressive punctuation (!, ?, ..., ~) "
+        "so TTS voices sound emotional and animated. Tag each line's emotion accurately (`excited`, `surprised`, "
+        "`curious`, `empathetic`, or `casual`). Use 2–3 natural intermediate grammar patterns. "
         "Provide an Uzbek title, the exchanges, and a concise Uzbek transcript showing each line "
         "(Korean + Uzbek translation) followed by 4 key vocabulary words (do not use ### headings or --- dividers)."
     )
@@ -242,7 +264,7 @@ async def build_morning_podcast() -> tuple[str, str]:
         contents=prompt,
         system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
         response_schema=MorningPodcast,
-        temperature=0.7,
+        temperature=0.8,
     )
     podcast = MorningPodcast.model_validate_json(res.text)
     mp3_path = await synthesize_podcast_mp3(podcast.exchanges)
