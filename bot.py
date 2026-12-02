@@ -55,14 +55,14 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
 
 
-class DialogueLine(BaseModel):
-    speaker: str  # "InJoon" or "SunHi"
-    korean: str
+class DialogueExchange(BaseModel):
+    injoon_korean: str
+    sunhi_korean: str
 
 
 class MorningPodcast(BaseModel):
     title_uz: str
-    dialogue: list[DialogueLine]
+    exchanges: list[DialogueExchange]
     transcript_and_vocab_uz: str
 
 
@@ -191,17 +191,23 @@ async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
     return tmp.name
 
 
-async def synthesize_podcast_mp3(dialogue: list[DialogueLine]) -> str:
+async def synthesize_podcast_mp3(exchanges: list[DialogueExchange]) -> str:
     audio_buf = io.BytesIO()
-    for line in dialogue:
-        clean_line = line.korean.strip()
-        if not clean_line:
-            continue
-        voice = VOICE_MALE if "injoon" in line.speaker.lower() else VOICE_FEMALE
-        communicate = edge_tts.Communicate(clean_line, voice)
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_buf.write(chunk["data"])
+    for idx, turn in enumerate(exchanges, start=1):
+        for speaker_label, raw_line, voice in (
+            ("InJoon", turn.injoon_korean, VOICE_MALE),
+            ("SunHi", turn.sunhi_korean, VOICE_FEMALE),
+        ):
+            clean_line = re.sub(
+                r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", raw_line.strip(), flags=re.I
+            )
+            if not clean_line:
+                continue
+            logger.info("Podcast turn %d [%s]: %s", idx, speaker_label, clean_line)
+            communicate = edge_tts.Communicate(clean_line, voice)
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    audio_buf.write(chunk["data"])
 
     if audio_buf.getbuffer().nbytes == 0:
         raise ValueError("Podkast audiosi yaratilmadi.")
@@ -225,11 +231,12 @@ def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
 
 async def build_morning_podcast() -> tuple[str, str]:
     prompt = (
-        "Create a realistic, engaging 6-to-8 line Korean conversation between two 20-something friends "
-        "(InJoon and SunHi) at an SNU 2B–3A level about everyday life in Korea (cafe, university, weather, "
-        "part-time work, weekend plans, or culture). Use 2–3 natural intermediate grammar patterns. "
-        "Provide an Uzbek title, the Korean dialogue lines, and a concise Uzbek transcript with 4 key vocabulary words "
-        "(do not use ### headings or --- dividers)."
+        "Create a realistic, engaging 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something friends: "
+        "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea (cafe, university, weather, "
+        "part-time work, weekend plans, or culture). Each exchange has one line from InJoon (`injoon_korean`) followed by "
+        "SunHi's reply (`sunhi_korean`). Use 2–3 natural intermediate grammar patterns. "
+        "Provide an Uzbek title, the exchanges, and a concise Uzbek transcript showing each line "
+        "(Korean + Uzbek translation) followed by 4 key vocabulary words (do not use ### headings or --- dividers)."
     )
     res = await generate_with_fallback(
         contents=prompt,
@@ -238,7 +245,7 @@ async def build_morning_podcast() -> tuple[str, str]:
         temperature=0.7,
     )
     podcast = MorningPodcast.model_validate_json(res.text)
-    mp3_path = await synthesize_podcast_mp3(podcast.dialogue)
+    mp3_path = await synthesize_podcast_mp3(podcast.exchanges)
     caption = f"🎧 **Kunlik Koreyscha Podkast: {podcast.title_uz}**\n\n{podcast.transcript_and_vocab_uz}"
     return mp3_path, caption
 
@@ -359,7 +366,7 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         with open(mp3_path, "rb") as audio_file:
             await update.message.reply_audio(
                 audio=audio_file,
-                title="Korean Dialogue Podcast",
+                title="Korean Dialogue Podcast (InJoon & SunHi)",
             )
         await safe_edit_html(status, caption)
     except Exception as exc:
