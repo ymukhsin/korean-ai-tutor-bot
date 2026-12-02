@@ -48,16 +48,18 @@ FALLBACK_MODELS = [
 MODEL_TIMEOUT_SECONDS = 12.0
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
-VOICE_MALE = "ko-KR-InJoonNeural"
+VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
+VOICE_MALE_FALLBACK = "ko-KR-InJoonNeural"
+
 COOLDOWN_SECONDS = 3.0
 KST = timezone(timedelta(hours=9))
 
-EMOTION_PROSODY: dict[str, tuple[str, str]] = {
-    "excited": ("+7%", "+5Hz"),
-    "surprised": ("+5%", "+7Hz"),
-    "curious": ("+2%", "+4Hz"),
-    "empathetic": ("-5%", "-3Hz"),
-    "casual": ("+1%", "+1Hz"),
+EMOTION_RATE: dict[str, str] = {
+    "excited": "+8%",
+    "surprised": "+6%",
+    "curious": "+5%",
+    "empathetic": "+1%",
+    "casual": "+5%",
 }
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -143,6 +145,14 @@ def check_cooldown(user_id: int) -> float:
     return 0.0
 
 
+def clean_for_tts(text: str) -> str:
+    cleaned = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", text.strip(), flags=re.I)
+    cleaned = cleaned.replace("~", " ").replace("…", ", ").replace("...", ", ")
+    cleaned = re.sub(r"^(헐|휴|야|에이|아이고)[!?,.\s]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def to_safe_html(text: str) -> str:
     cleaned = re.sub(r"(?m)^\s*---+\s*$", "", text)
     escaped = html.escape(cleaned)
@@ -201,38 +211,41 @@ async def generate_with_fallback(
 async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
-    communicate = edge_tts.Communicate(text.strip(), voice, rate="+2%", pitch="+2Hz")
+    communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate="+4%")
     await communicate.save(tmp.name)
     return tmp.name
 
 
-async def _render_tts_bytes(text: str, voice: str, rate: str, pitch: str) -> bytes:
-    buf = io.BytesIO()
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            buf.write(chunk["data"])
-    return buf.getvalue()
+async def _render_edge_line(text: str, is_male: bool, rate: str) -> bytes:
+    voices = (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK) if is_male else (VOICE_FEMALE,)
+    for voice in voices:
+        try:
+            buf = io.BytesIO()
+            communicate = edge_tts.Communicate(text, voice, rate=rate)
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    buf.write(chunk["data"])
+            data = buf.getvalue()
+            if data:
+                return data
+        except Exception as exc:
+            logger.warning("Edge voice %s failed (%s), trying next...", voice, exc)
+    return b""
 
 
-async def synthesize_podcast_mp3(exchanges: list[DialogueExchange]) -> str:
+async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> str:
     tasks = []
-    for idx, turn in enumerate(exchanges, start=1):
+    for turn in exchanges:
         turns = (
-            ("InJoon", turn.injoon_korean, turn.injoon_emotion, VOICE_MALE),
-            ("SunHi", turn.sunhi_korean, turn.sunhi_emotion, VOICE_FEMALE),
+            (True, turn.injoon_korean, turn.injoon_emotion),
+            (False, turn.sunhi_korean, turn.sunhi_emotion),
         )
-        for speaker_label, raw_line, emotion, voice in turns:
-            clean_line = re.sub(
-                r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", raw_line.strip(), flags=re.I
-            )
+        for is_male, raw_line, emotion in turns:
+            clean_line = clean_for_tts(raw_line)
             if not clean_line:
                 continue
-            rate, pitch = EMOTION_PROSODY.get(emotion, ("+0%", "+0Hz"))
-            logger.info(
-                "Podcast turn %d [%s | %s]: %s", idx, speaker_label, emotion, clean_line
-            )
-            tasks.append(_render_tts_bytes(clean_line, voice, rate, pitch))
+            rate = EMOTION_RATE.get(emotion, "+5%")
+            tasks.append(_render_edge_line(clean_line, is_male, rate))
 
     chunks = await asyncio.gather(*tasks)
     audio_data = b"".join(chunks)
@@ -285,13 +298,14 @@ def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
 
 async def build_morning_podcast() -> tuple[str, str]:
     prompt = (
-        "Create a lively, expressive, emotional 3-to-4 exchange (6-to-8 line) Korean conversation between two "
-        "20-something close friends: InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
-        "(cafe mishaps, exam stress, part-time work stories, weekend plans, or funny situations). "
-        "Make it sound like real spoken Korean—NOT stiff textbook reading! Use natural reactions and fillers "
-        "(e.g., 헐, 진짜?, 와 대박!, 에이~ 설마, 아이고..., 그니까요!) and expressive punctuation (!, ?, ..., ~) "
-        "so TTS voices sound emotional and animated. Tag each line's emotion accurately (`excited`, `surprised`, "
-        "`curious`, `empathetic`, or `casual`). Use 2–3 natural intermediate grammar patterns. "
+        "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two university friends: "
+        "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
+        "(cafe recommendations, exam week, part-time work, weekend plans, or local food). "
+        "IMPORTANT for natural TTS intonation: write smooth, complete spoken Korean sentences using expressive "
+        "conversational endings (-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?) and natural phrases like "
+        "'아, 진짜요?', '그러게요', '맞아요', '어머, 정말요?'. "
+        "NEVER use single-syllable comic interjections (like 헐, 휴, 에이, 야) and NEVER use '~' or '...' symbols, "
+        "because TTS reads them robotically. "
         "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
         "formatted as `koreyscha — o'zbekcha ma'nosi`."
     )
@@ -299,12 +313,12 @@ async def build_morning_podcast() -> tuple[str, str]:
         contents=prompt,
         system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
         response_schema=MorningPodcast,
-        temperature=0.8,
+        temperature=0.75,
     )
     podcast = MorningPodcast.model_validate_json(res.text)
-    mp3_path = await synthesize_podcast_mp3(podcast.exchanges)
+    audio_path = await synthesize_podcast_audio(podcast.exchanges)
     caption_html = format_podcast_html(podcast)
-    return mp3_path, caption_html
+    return audio_path, caption_html
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -346,12 +360,12 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
-    mp3_path = None
+    audio_path = None
     try:
-        mp3_path, caption_html = await build_morning_podcast()
+        audio_path, caption_html = await build_morning_podcast()
         quiz = await build_topik_quiz()
 
-        with open(mp3_path, "rb") as f:
+        with open(audio_path, "rb") as f:
             audio_bytes = f.read()
 
         for chat_id in subscribers:
@@ -374,8 +388,8 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         logger.exception("Daily broadcast generation failed")
     finally:
-        if mp3_path and os.path.exists(mp3_path):
-            os.remove(mp3_path)
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -416,12 +430,13 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
-    mp3_path = None
+    audio_path = None
     try:
-        mp3_path, caption_html = await build_morning_podcast()
-        with open(mp3_path, "rb") as audio_file:
+        audio_path, caption_html = await build_morning_podcast()
+        with open(audio_path, "rb") as audio_file:
             await update.message.reply_audio(
                 audio=audio_file,
+                filename="korean_podcast.mp3",
                 title="Korean Dialogue Podcast (InJoon & SunHi)",
             )
         await status.edit_text(caption_html, parse_mode=ParseMode.HTML)
@@ -429,8 +444,8 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         logger.exception("Podcast command failed")
         await status.edit_text(f"Xatolik yuz berdi: {exc}")
     finally:
-        if mp3_path and os.path.exists(mp3_path):
-            os.remove(mp3_path)
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
 
 
 async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
