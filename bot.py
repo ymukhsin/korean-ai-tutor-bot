@@ -40,18 +40,23 @@ logger = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-FALLBACK_MODELS = [
+FAST_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+]
+QUALITY_MODELS = [
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
 ]
-MODEL_TIMEOUT_SECONDS = 12.0
+MODEL_TIMEOUT_SECONDS = 10.0
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
 VOICE_MALE_FALLBACK = "ko-KR-InJoonNeural"
 
-COOLDOWN_SECONDS = 3.0
+COOLDOWN_SECONDS = 2.5
 KST = timezone(timedelta(hours=9))
 
 EMOTION_RATE: dict[str, str] = {
@@ -92,7 +97,7 @@ class TopikQuiz(BaseModel):
 
 EXPLAIN_PROMPT = """
 You are a sharp, friendly Korean-to-Uzbek language tutor for intermediate learners (SNU 2B–3A level).
-Analyze the user's Korean text or screenshot and reply clearly in natural, grammatically accurate, modern Uzbek:
+Analyze the user's Korean text or screenshot and reply concisely in natural, grammatically accurate, modern Uzbek:
 
 1. **Tarjima:** Natural Uzbek translation of the Korean text.
 2. **Grammatika va Iboralar:** Break down key intermediate grammar patterns (e.g., -거든요, -는 바람에, -다 보면, -티가 나다) and real-life nuances.
@@ -100,7 +105,7 @@ Analyze the user's Korean text or screenshot and reply clearly in natural, gramm
 
 Formatting rules:
 - Do NOT use `###` headings or `---` divider lines.
-- Keep it clean, concise, and easy to read on a phone screen.
+- Keep explanations punchy and easy to scan on mobile.
 - At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the clean Korean sentence(s) to pronounce aloud (no Uzbek, no markdown, no labels).
 """
 
@@ -114,6 +119,7 @@ Listen carefully to the user's Korean voice message and provide:
 
 Formatting rules:
 - Do NOT use `###` headings or `---` divider lines.
+- Keep it concise and actionable.
 - At the very end, output a single line starting with `TTS_TEXT:` containing ONLY the natural native Korean rewrite so the user can listen and shadow it (no Uzbek, no markdown).
 """
 
@@ -177,12 +183,15 @@ async def safe_edit_html(message, raw_text: str) -> None:
 async def generate_with_fallback(
     contents,
     system_instruction: str,
+    models: list[str] = FAST_MODELS,
     response_schema=None,
     temperature: float = 0.35,
+    max_output_tokens: int = 900,
 ):
     config_kwargs = {
         "system_instruction": system_instruction,
         "temperature": temperature,
+        "max_output_tokens": max_output_tokens,
     }
     if response_schema is not None:
         config_kwargs["response_mime_type"] = "application/json"
@@ -191,7 +200,7 @@ async def generate_with_fallback(
     config = types.GenerateContentConfig(**config_kwargs)
     last_err = None
 
-    for model_name in FALLBACK_MODELS:
+    for model_name in models:
         try:
             return await asyncio.wait_for(
                 client.aio.models.generate_content(
@@ -214,6 +223,19 @@ async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
     communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate="+4%")
     await communicate.save(tmp.name)
     return tmp.name
+
+
+async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) -> None:
+    audio_path = None
+    try:
+        audio_path = await synthesize_korean(tts_text)
+        with open(audio_path, "rb") as audio_file:
+            await bot.send_voice(chat_id=chat_id, voice=audio_file, caption=caption)
+    except Exception as exc:
+        logger.warning("Background TTS voice delivery failed: %s", exc)
+    finally:
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
 
 
 async def _render_edge_line(text: str, is_male: bool, rate: str) -> bytes:
@@ -312,8 +334,10 @@ async def build_morning_podcast() -> tuple[str, str]:
     res = await generate_with_fallback(
         contents=prompt,
         system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
+        models=QUALITY_MODELS,
         response_schema=MorningPodcast,
         temperature=0.75,
+        max_output_tokens=1100,
     )
     podcast = MorningPodcast.model_validate_json(res.text)
     audio_path = await synthesize_podcast_audio(podcast.exchanges)
@@ -325,14 +349,16 @@ async def build_topik_quiz() -> TopikQuiz:
     prompt = (
         "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
         "testing Korean vocabulary, grammar nuance, or short-passage comprehension. "
-        "Provide 4 concise Korean options (each under 80 characters), the 0-based correct_index, "
-        "and a clear, natural Uzbek explanation under 180 characters explaining why the answer is right."
+        "Provide 4 concise Korean options (each under 70 characters), the 0-based correct_index, "
+        "and a crisp Uzbek explanation under 160 characters explaining why the answer is right."
     )
     res = await generate_with_fallback(
         contents=prompt,
         system_instruction="You are a TOPIK II exam item writer.",
+        models=FAST_MODELS,
         response_schema=TopikQuiz,
         temperature=0.7,
+        max_output_tokens=450,
     )
     return TopikQuiz.model_validate_json(res.text)
 
@@ -470,12 +496,13 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
         return
 
-    status_msg = await update.message.reply_text("Tahlil qilinmoqda...")
+    status_msg = await update.message.reply_text("⚡ Tahlil qilinmoqda...")
 
     try:
         contents = []
         if update.message.photo:
-            photo = update.message.photo[-1]
+            photos = update.message.photo
+            photo = photos[-2] if len(photos) >= 2 else photos[-1]
             tg_file = await context.bot.get_file(photo.file_id)
             img_bytes = bytes(await tg_file.download_as_bytearray())
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
@@ -487,20 +514,23 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         response = await generate_with_fallback(
             contents=contents,
             system_instruction=EXPLAIN_PROMPT,
+            models=FAST_MODELS,
             temperature=0.3,
+            max_output_tokens=750,
         )
 
         explanation, tts_text = parse_reply_and_tts(response.text or "")
         await safe_edit_html(status_msg, explanation)
 
         if tts_text:
-            audio_path = await synthesize_korean(tts_text)
-            try:
-                with open(audio_path, "rb") as audio_file:
-                    await update.message.reply_voice(voice=audio_file, caption="Talaffuz (ko-KR)")
-            finally:
-                if os.path.exists(audio_path):
-                    os.remove(audio_path)
+            asyncio.create_task(
+                send_voice_background(
+                    context.bot,
+                    update.effective_chat.id,
+                    tts_text,
+                    "Talaffuz (ko-KR)",
+                )
+            )
 
     except Exception as exc:
         logger.exception("Error processing text/photo")
@@ -513,7 +543,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
         return
 
-    status_msg = await update.message.reply_text("Ovozli xabaringiz tinglanmoqda...")
+    status_msg = await update.message.reply_text("🎙 Tinglanmoqda...")
 
     try:
         voice = update.message.voice
@@ -528,23 +558,23 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         response = await generate_with_fallback(
             contents=contents,
             system_instruction=VOICE_COACH_PROMPT,
+            models=FAST_MODELS,
             temperature=0.3,
+            max_output_tokens=750,
         )
 
         feedback, tts_text = parse_reply_and_tts(response.text or "")
         await safe_edit_html(status_msg, feedback)
 
         if tts_text:
-            audio_path = await synthesize_korean(tts_text)
-            try:
-                with open(audio_path, "rb") as audio_file:
-                    await update.message.reply_voice(
-                        voice=audio_file,
-                        caption="Tabiiy talaffuz (Shadowing uchun)",
-                    )
-            finally:
-                if os.path.exists(audio_path):
-                    os.remove(audio_path)
+            asyncio.create_task(
+                send_voice_background(
+                    context.bot,
+                    update.effective_chat.id,
+                    tts_text,
+                    "Tabiiy talaffuz (Shadowing uchun)",
+                )
+            )
 
     except Exception as exc:
         logger.exception("Error processing voice message")
