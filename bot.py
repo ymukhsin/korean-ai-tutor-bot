@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -422,16 +422,37 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
     msg = (
-        f"Salom, {html.escape(user.first_name or 'do‘stim')}! 👋\n\n"
-        "Men sizning shaxsiy Koreys tili AI murabbiyingizman:\n"
-        "• <b>Matn yoki skrinshot yuboring</b> — o'zbek tilida tarjima, grammatika tahlili va talaffuz audiosini yuboraman.\n"
-        "• <b>Koreyscha ovozli xabar (voice) yuboring</b> — gaplaringizni tekshirib, tabiiy koreyscha variant va audio bilan javob beraman.\n"
-        "• <b>Har kuni ertalab (08:30 KST)</b> — 2 kishilik koreyscha podkast va TOPIK testini avtomatik yuboraman.\n\n"
-        "<b>Buyruqlar:</b>\n"
-        "/podcast — Hoziroq yangi 2 kishilik podkast olish\n"
-        "/quiz — Hoziroq yangi TOPIK test savolini ishlash\n"
-        "/stop — Kunlik xabarlarni to'xtatish | /resume — Qayta yoqish\n\n"
+        f"Assalomu alaykum, <b>{html.escape(user.first_name or 'do‘stim')}</b>! 👋\n\n"
+        "<b>HaruSori</b> — sizning shaxsiy koreys tili AI murabbiyingiz.\n\n"
+        "🚀 <b>Hoziroq sinab ko'ring:</b>\n"
+        "• <b>Koreyscha matn yoki skrinshot yuboring</b> — o'zbekcha tarjima, grammatika tahlili va talaffuz audiosini olasiz.\n"
+        "• <b>Koreyscha ovozli xabar (voice) yuboring</b> — nutqingizni tekshirib, tabiiy koreyscha variant va shadowing audiosini yuboraman.\n"
+        "• <b>Har kuni 08:30 da (KST)</b> — 2 kishilik koreyscha podkast va TOPIK II testini avtomatik yuboraman.\n\n"
+        "📌 <b>Tezkor buyruqlar:</b>\n"
+        "/podcast — Yangi 2 kishilik koreyscha podkast\n"
+        "/quiz — Yangi TOPIK II test savoli\n"
+        "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
         "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = (
+        "📖 <b>HaruSori — Foydalanish Qo'llanmasi</b>\n\n"
+        "<b>1. Matn va Skrinshot Tahlili</b>\n"
+        "Istalgan koreyscha gap, kitob sahifasi yoki darslik skrinshotini yuboring. Bot uni o'zbek tiliga tarjima qiladi, muhim grammatik qo'shimchalarni tushuntiradi va to'g'ri talaffuz audiosini yuboradi.\n\n"
+        "<b>2. Ovozli Nutq Murabbiyi (Voice Coach)</b>\n"
+        "Telegram mikrofoni orqali koreyscha gapirib yuboring. Bot nima deganingizni yozib ko'rsatadi, xatolaringizni tahlil qiladi va koreys yoshlari kabi tabiiy aytilishini audio qilib beradi.\n\n"
+        "<b>3. Kunlik Avtomatik Dars (08:30 KST)</b>\n"
+        "Har kuni ertalab InJoon va SunHi ishtirokidagi qisqa suhbat (MP3 + matn) hamda bitta TOPIK II testi yuboriladi.\n\n"
+        "<b>Barcha buyruqlar:</b>\n"
+        "• /start — Botni faollashtirish va kunlik darslarga obuna bo'lish\n"
+        "• /podcast — Hoziroq yangi 2 kishilik podkast tinglash\n"
+        "• /quiz — Hoziroq TOPIK II test savolini yechish\n"
+        "• /stop — Kunlik avtomatik xabarlarni to'xtatish\n"
+        "• /resume — Kunlik avtomatik xabarlarni qayta yoqish\n"
+        "• /help — Ushbu qo'llanmani ko'rish"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
@@ -581,6 +602,19 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await status_msg.edit_text(f"Ovozni tahlil qilishda xatolik: {exc}")
 
 
+async def post_init(application: Application) -> None:
+    commands = [
+        BotCommand("start", "Botni ishga tushirish va obuna bo'lish"),
+        BotCommand("podcast", "2 kishilik koreyscha podkast olish"),
+        BotCommand("quiz", "TOPIK II test savolini ishlash"),
+        BotCommand("help", "To'liq qo'llanma va imkoniyatlar"),
+        BotCommand("stop", "Kunlik podkast va testlarni to'xtatish"),
+        BotCommand("resume", "Kunlik xabarlarni qayta yoqish"),
+    ]
+    await application.bot.set_my_commands(commands)
+    logger.info("Telegram slash command menu registered.")
+
+
 def main() -> None:
     init_db()
     logger.info("Neon database initialized.")
@@ -590,6 +624,7 @@ def main() -> None:
     app = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
+        .post_init(post_init)
         .connect_timeout(15.0)
         .read_timeout(30.0)
         .write_timeout(30.0)
@@ -603,6 +638,7 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("stop", stop_cmd))
     app.add_handler(CommandHandler("resume", resume_cmd))
     app.add_handler(CommandHandler("podcast", podcast_cmd))
