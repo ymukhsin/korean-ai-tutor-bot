@@ -46,8 +46,8 @@ FAST_MODELS = [
     "gemini-3.8-flash",
 ]
 QUALITY_MODELS = [
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.8-flash",
 ]
 MODEL_TIMEOUT_SECONDS = 10.0
