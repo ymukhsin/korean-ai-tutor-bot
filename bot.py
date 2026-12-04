@@ -1,5 +1,5 @@
 import asyncio
-from datetime import time as dt_time, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 import html
 import io
 import logging
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 
 FAST_MODELS = [
     "gemini-3.5-flash-lite",
@@ -139,6 +140,15 @@ def start_health_server() -> None:
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     logger.info("Health server listening on port %s", port)
     server.serve_forever()
+
+
+def get_memory_mb() -> float:
+    try:
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:
+        return 0.0
 
 
 def check_cooldown(user_id: int) -> float:
@@ -432,6 +442,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/podcast — Yangi 2 kishilik koreyscha podkast\n"
         "/quiz — Yangi TOPIK II test savoli\n"
         "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
+        "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
@@ -452,6 +463,33 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /stop — Kunlik avtomatik xabarlarni to'xtatish\n"
         "• /resume — Kunlik avtomatik xabarlarni qayta yoqish\n"
         "• /help — Ushbu qo'llanmani ko'rish"
+    )
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    if ADMIN_ID == 0:
+        await update.message.reply_text(
+            f"🔑 Sizning Telegram ID: <code>{user_id}</code>\n"
+            "Uni Render → <b>Environment</b> bo'limiga <code>ADMIN_ID</code> nomi bilan qo'shing.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if user_id != ADMIN_ID:
+        return
+
+    subscribers = await asyncio.to_thread(get_active_subscribers)
+    ram_mb = get_memory_mb()
+    now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
+
+    msg = (
+        "📊 <b>HaruSori Admin Statistikasi</b>\n\n"
+        f"👥 <b>Faol obunachilar:</b> {len(subscribers)} ta\n"
+        f"🧠 <b>Server RAM:</b> {ram_mb:.1f} MB / 512 MB\n"
+        "⏰ <b>Kunlik dars vaqti:</b> 08:30 KST\n"
+        f"🕒 <b>Hozirgi vaqt:</b> {now_kst}"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
@@ -638,6 +676,7 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("stop", stop_cmd))
     app.add_handler(CommandHandler("resume", resume_cmd))
     app.add_handler(CommandHandler("podcast", podcast_cmd))
