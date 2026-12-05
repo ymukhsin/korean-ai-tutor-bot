@@ -359,18 +359,31 @@ async def build_topik_quiz() -> TopikQuiz:
     prompt = (
         "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
         "testing Korean vocabulary, grammar nuance, or short-passage comprehension. "
-        "Provide 4 concise Korean options (each under 70 characters), the 0-based correct_index, "
+        "Provide 4 DISTINCT, non-identical Korean options (each under 70 characters), the 0-based correct_index, "
         "and a crisp Uzbek explanation under 160 characters explaining why the answer is right."
     )
-    res = await generate_with_fallback(
-        contents=prompt,
-        system_instruction="You are a TOPIK II exam item writer.",
-        models=FAST_MODELS,
-        response_schema=TopikQuiz,
-        temperature=0.7,
-        max_output_tokens=450,
-    )
-    return TopikQuiz.model_validate_json(res.text)
+    last_err = None
+    for model_list in (FAST_MODELS, ["gemini-3.5-flash", "gemini-3.8-flash"]):
+        try:
+            res = await generate_with_fallback(
+                contents=prompt,
+                system_instruction="You are a TOPIK II exam item writer. Every option must be unique.",
+                models=model_list,
+                response_schema=TopikQuiz,
+                temperature=0.65,
+                max_output_tokens=450,
+            )
+            quiz = TopikQuiz.model_validate_json(res.text)
+            cleaned = [opt.strip()[:100] for opt in quiz.options if opt.strip()]
+            if len(cleaned) == 4 and len(set(cleaned)) == 4 and 0 <= quiz.correct_index < 4:
+                quiz.options = cleaned
+                return quiz
+            last_err = ValueError(f"Duplicate quiz options returned: {cleaned}")
+            logger.warning("Retrying quiz generation due to duplicate options: %s", cleaned)
+        except Exception as exc:
+            last_err = exc
+
+    raise RuntimeError(f"TOPIK savoli yaratilmadi: {last_err}")
 
 
 async def send_quiz_to_chat(bot, chat_id: int, quiz: TopikQuiz) -> None:
@@ -442,7 +455,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/podcast — Yangi 2 kishilik koreyscha podkast\n"
         "/quiz — Yangi TOPIK II test savoli\n"
         "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
-        "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
