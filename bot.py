@@ -70,6 +70,8 @@ EMOTION_RATE: dict[str, str] = {
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
+MEDIA_SEMAPHORE = asyncio.Semaphore(4)
+MAX_VOICE_BYTES = 3 * 1024 * 1024  # 3 MB (~10 mins of OGG audio)
 
 EmotionType = Literal["excited", "surprised", "curious", "empathetic", "casual"]
 
@@ -569,25 +571,26 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     status_msg = await update.message.reply_text("⚡ Tahlil qilinmoqda...")
 
     try:
-        contents = []
-        if update.message.photo:
-            photos = update.message.photo
-            photo = photos[-2] if len(photos) >= 2 else photos[-1]
-            tg_file = await context.bot.get_file(photo.file_id)
-            img_bytes = bytes(await tg_file.download_as_bytearray())
-            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-            caption = update.message.caption or "Ushbu rasmdagi koreyscha matnni tahlil qiling."
-            contents.append(caption)
-        elif update.message.text:
-            contents.append(update.message.text)
+        async with MEDIA_SEMAPHORE:
+            contents = []
+            if update.message.photo:
+                photos = update.message.photo
+                photo = photos[-2] if len(photos) >= 2 else photos[-1]
+                tg_file = await context.bot.get_file(photo.file_id)
+                img_bytes = bytes(await tg_file.download_as_bytearray())
+                contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+                caption = update.message.caption or "Ushbu rasmdagi koreyscha matnni tahlil qiling."
+                contents.append(caption)
+            elif update.message.text:
+                contents.append(update.message.text)
 
-        response = await generate_with_fallback(
-            contents=contents,
-            system_instruction=EXPLAIN_PROMPT,
-            models=FAST_MODELS,
-            temperature=0.3,
-            max_output_tokens=750,
-        )
+            response = await generate_with_fallback(
+                contents=contents,
+                system_instruction=EXPLAIN_PROMPT,
+                models=FAST_MODELS,
+                temperature=0.3,
+                max_output_tokens=750,
+            )
 
         explanation, tts_text = parse_reply_and_tts(response.text or "")
         await safe_edit_html(status_msg, explanation)
@@ -613,25 +616,30 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
         return
 
+    voice = update.message.voice
+    if voice.file_size and voice.file_size > MAX_VOICE_BYTES:
+        await update.message.reply_text("Ovozli xabar juda uzun (maksimal 3 MB / ~10 daqiqa).")
+        return
+
     status_msg = await update.message.reply_text("🎙 Tinglanmoqda...")
 
     try:
-        voice = update.message.voice
-        tg_file = await context.bot.get_file(voice.file_id)
-        audio_bytes = bytes(await tg_file.download_as_bytearray())
+        async with MEDIA_SEMAPHORE:
+            tg_file = await context.bot.get_file(voice.file_id)
+            audio_bytes = bytes(await tg_file.download_as_bytearray())
 
-        contents = [
-            types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
-            "Foydalanuvchining koreyscha nutqini tahlil qiling va tabiiy koreyscha variantni bering.",
-        ]
+            contents = [
+                types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+                "Foydalanuvchining koreyscha nutqini tahlil qiling va tabiiy koreyscha variantni bering.",
+            ]
 
-        response = await generate_with_fallback(
-            contents=contents,
-            system_instruction=VOICE_COACH_PROMPT,
-            models=FAST_MODELS,
-            temperature=0.3,
-            max_output_tokens=750,
-        )
+            response = await generate_with_fallback(
+                contents=contents,
+                system_instruction=VOICE_COACH_PROMPT,
+                models=FAST_MODELS,
+                temperature=0.3,
+                max_output_tokens=750,
+            )
 
         feedback, tts_text = parse_reply_and_tts(response.text or "")
         await safe_edit_html(status_msg, feedback)
