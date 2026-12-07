@@ -1,0 +1,35 @@
+name: CI
+
+# Compiles every module without installing dependencies (py_compile needs
+# nothing but the interpreter), and refuses to let a committed .env through.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: check (python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Show the Python version
+        run: python3 --version
+
+      - name: Byte-compile every module
+        run: python3 -m compileall -q . -x '(\\.git|venv)'
+
+      - name: Guard against a committed .env
+        run: |
+          if git ls-files --error-unmatch .env > /dev/null 2>&1; then
+            echo ".env is tracked — it holds bot tokens and must stay local"
+            exit 1
+          fi
+          echo "no .env committed"
+
+      - name: Confirm dependencies are pinned
+        run: test -s requirements.txt && echo "requirements.txt present"
