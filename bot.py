@@ -10,13 +10,14 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Literal
+from urllib.parse import quote
 
 import edge_tts
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -27,6 +28,7 @@ from telegram.ext import (
 )
 
 from db import get_active_subscribers, init_db, set_subscription, upsert_subscriber
+
 
 load_dotenv()
 
@@ -450,6 +452,20 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
+
+    bot_username = context.bot.username or "HaruSoriBot"
+    share_text = (
+        "🇰🇷 HaruSori — Koreys tilini o'zbek tilida o'rganish uchun bepul AI murabbiy!\n"
+        "Skrinshot tahlili, talaffuz audiosi, kunlik 2 kishilik podkast va TOPIK II testlari:"
+    )
+    share_url = (
+        f"https://t.me/share/url?url={quote(f'https://t.me/{bot_username}')}"
+        f"&text={quote(share_text)}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📲 Do'stlarga ulashish", url=share_url)]]
+    )
+
     msg = (
         f"Assalomu alaykum, <b>{html.escape(user.first_name or 'do‘stim')}</b>! 👋\n\n"
         "<b>HaruSori</b> — sizning shaxsiy koreys tili AI murabbiyingiz.\n\n"
@@ -461,8 +477,63 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/podcast — Yangi 2 kishilik koreyscha podkast\n"
         "/quiz — Yangi TOPIK II test savoli\n"
         "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
+        "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+        return
+
+    replied = update.message.reply_to_message
+    raw_text = (update.message.text or "").partition(" ")[2].strip()
+
+    if not replied and not raw_text:
+        await update.message.reply_text(
+            "📢 <b>Admin Broadcast qo'llanmasi:</b>\n\n"
+            "• Istalgan xabarga (matn, rasm, audio) <b>reply</b> qilib <code>/broadcast</code> yozing, yoki\n"
+            "• <code>/broadcast Yangilik matni...</code> ko'rinishida yuboring.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    subscribers = await asyncio.to_thread(get_active_subscribers)
+    if not subscribers:
+        await update.message.reply_text("Faol obunachilar topilmadi.")
+        return
+
+    status = await update.message.reply_text(
+        f"📢 {len(subscribers)} ta obunachiga xabar yuborilmoqda..."
+    )
+    sent = 0
+    failed = 0
+
+    for chat_id in subscribers:
+        try:
+            if replied:
+                await context.bot.copy_message(
+                    chat_id=chat_id,
+                    from_chat_id=update.effective_chat.id,
+                    message_id=replied.message_id,
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=to_safe_html(raw_text),
+                    parse_mode=ParseMode.HTML,
+                )
+            sent += 1
+            await asyncio.sleep(0.1)
+        except Exception as exc:
+            failed += 1
+            logger.warning("Broadcast failed for %s: %s", chat_id, exc)
+
+    await status.edit_text(
+        f"✅ <b>Broadcast yakunlandi!</b>\n\n"
+        f"📨 <b>Yuborildi:</b> {sent} ta\n"
+        f"⚠️ <b>Yetib bormadi:</b> {failed} ta",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -699,6 +770,7 @@ def main() -> None:
     )
 
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("stop", stop_cmd))
