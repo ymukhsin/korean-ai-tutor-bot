@@ -477,7 +477,6 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/podcast — Yangi 2 kishilik koreyscha podkast\n"
         "/quiz — Yangi TOPIK II test savoli\n"
         "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
-        "⚠️ <i>Eslatma: Shaxsiy yoki maxfiy ma'lumotlarni yubormang.</i>"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
