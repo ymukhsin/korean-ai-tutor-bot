@@ -81,6 +81,15 @@ Built with **python-telegram-bot** polling, **Gemini Flash** with automatic mode
 
 ## 🚀 Quick Start
 
+### Prerequisites
+
+- **Python 3.11.11** — the version pinned in `.python-version` and the one Render builds against.
+- A **Telegram bot token** from [@BotFather](https://t.me/BotFather).
+- A **Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey).
+- A **PostgreSQL** database — the free [Neon](https://neon.tech) tier is what the deployment targets. No manual migration is needed; the table is created on boot.
+
+### Install
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
@@ -140,6 +149,17 @@ python bot.py
 - byte-compiles every module with `python3 -m compileall`;
 - fails if `.env` was ever committed;
 - confirms `requirements.txt` exists and is non-empty.
+
+Reproduce all three checks locally before pushing:
+
+```bash
+python3 -m compileall -q . -x '(\.git|venv)'   # byte-compile every module
+test -s requirements.txt                       # dependencies are present
+git ls-files --error-unmatch .env              # must FAIL: .env stays untracked
+```
+
+The last command is *supposed* to exit non-zero on a healthy checkout — it only
+succeeds if `.env` has been committed, which is exactly what CI rejects.
 
 ---
 
