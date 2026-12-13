@@ -600,22 +600,60 @@ async def _with_retry_after(call_fn):
         return await call_fn()
 
 
+ALLOWED_KOREAN_LINE_LATIN = {"KTX", "SNS", "AI", "TOPIK", "PC"}
+_NON_KOREAN_TOKEN_RE = re.compile(r"\[[^\]]*\]|([A-Za-z]+(?:-[A-Za-z]+)*)")
+
+
+def _sanitize_korean_dialogue_line(text: str) -> str:
+    stripped = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", text.strip(), flags=re.I)
+
+    def _replace_latin(match: re.Match) -> str:
+        word = match.group(1)
+        if word is None:
+            return match.group(0)
+        if word.upper() in ALLOWED_KOREAN_LINE_LATIN:
+            return word
+        logger.warning("Stripped accidental non-Korean token %r from podcast line", word)
+        return ""
+
+    cleaned = _NON_KOREAN_TOKEN_RE.sub(_replace_latin, stripped)
+    cleaned = re.sub(r"\s+([,.?!])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _sanitize_podcast_dialogue(podcast: MorningPodcast) -> None:
+    for turn in podcast.exchanges:
+        turn.injoon_korean = _sanitize_korean_dialogue_line(turn.injoon_korean)
+        turn.sunhi_korean = _sanitize_korean_dialogue_line(turn.sunhi_korean)
+
+
 async def get_or_create_podcast(
     user_id: int | None = None,
     force_refresh: bool = False,
-) -> tuple[bytes, str, str]:
+) -> tuple[bytes, str, str, str]:
     cached = None if force_refresh else PODCAST_CACHE.get("latest")
     if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
         if user_id is not None:
             cached["heard_users"].add(user_id)
-        return cached["audio_bytes"], cached["filename"], cached["caption"]
+        return (
+            cached["audio_bytes"],
+            cached["filename"],
+            cached["caption"],
+            cached["title_uz"],
+        )
 
     async with PODCAST_LOCK:
         cached = None if force_refresh else PODCAST_CACHE.get("latest")
         if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
             if user_id is not None:
                 cached["heard_users"].add(user_id)
-            return cached["audio_bytes"], cached["filename"], cached["caption"]
+            return (
+                cached["audio_bytes"],
+                cached["filename"],
+                cached["caption"],
+                cached["title_uz"],
+            )
 
         available = [t for t in PODCAST_TOPICS if t not in RECENT_PODCAST_TOPICS] or PODCAST_TOPICS
         topic = random.choice(available)
@@ -625,37 +663,86 @@ async def get_or_create_podcast(
             f"Create a lively, natural 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
             f"InJoon (male) and SunHi (female), at an SNU 2B–3A level specifically centered on this scenario:\n"
             f"TOPIC: {topic}\n\n"
-            "Include a playful disagreement, unexpected surprise, or funny twist directly tied to the topic. "
-            "Do NOT include generic 'how is the weather' or 'let's go to a cafe' filler unless the topic specifically calls for it. "
-            "Write warm, authentic spoken Korean sentences using natural conversational reactions "
-            "('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') and expressive conversational endings "
-            "(-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?). "
-            "You may lightly include inline vocal cues like [laughing], [curious], or [warmly] where natural. "
-            "NEVER use single-syllable comic interjections (like 헐, 휴, 에이, 야) and NEVER use '~' or '...' symbols, "
-            "because TTS reads them robotically. "
-            "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
-            "formatted as `koreyscha — o'zbekcha ma'nosi`."
+            "STRICT LANGUAGE & REGISTER RULES:\n"
+            "1. `injoon_korean` and `sunhi_korean` MUST contain 100% pure Korean Hangul (only standard numerals/acronyms like KTX, SNS, AI, TOPIK, PC방, 7시 are allowed — NEVER mix Uzbek, English, or any Latin words like 'chiptasi' into the Korean lines).\n"
+            "2. Keep ONE consistent polite speech register (`해요체`: `-아/어요`, `-거든요`, `-잖아요`, `-더라고요`) throughout the entire conversation and have them address each other strictly as `선희 씨` and `인준 씨` (NEVER mix casual `선희야` or `인준아` with `-요` endings).\n"
+            "3. Every single Korean word or expression listed in `key_vocab_uz` MUST actually appear verbatim (or in conjugated form) inside `injoon_korean` or `sunhi_korean`.\n"
+            "4. Write clean, grammatically accurate, typo-free Uzbek translations in `title_uz`, `injoon_uzbek`, `sunhi_uzbek`, and `key_vocab_uz` (for example, write `Shunday-a.`, never `Shundau-ya.`).\n"
+            "5. Include a playful disagreement, unexpected surprise, or funny twist directly tied to the topic, and avoid generic 'how is the weather / let's go to a cafe' filler unless the topic specifically calls for it.\n"
+            "6. You may lightly include inline vocal cues like [laughing], [curious], or [warmly] where natural, and NEVER use single-syllable comic interjections (헐, 휴, 에이, 야) or '~' / '...' symbols.\n"
+            "7. Provide 4 key vocabulary items formatted as `koreyscha — o'zbekcha ma'nosi`."
         )
         res = await generate_with_fallback(
             contents=prompt,
-            system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
+            system_instruction="You are a Korean curriculum creator for Uzbek learners writing pure Korean dialogue and clean, typo-free Uzbek.",
             models=FAST_MODELS,
             response_schema=MorningPodcast,
             temperature=0.85,
             max_output_tokens=1100,
         )
         podcast = MorningPodcast.model_validate_json(res.text)
+        _sanitize_podcast_dialogue(podcast)
         audio_bytes, filename = await synthesize_podcast_audio(podcast.exchanges)
         caption = format_podcast_html(podcast)
+        title_uz = podcast.title_uz.strip()
         PODCAST_CACHE["latest"] = {
             "id": uuid.uuid4().hex[:8],
             "audio_bytes": audio_bytes,
             "filename": filename,
             "caption": caption,
+            "title_uz": title_uz,
             "heard_users": {user_id} if user_id is not None else set(),
         }
         gc.collect()
-        return audio_bytes, filename, caption
+        return audio_bytes, filename, caption, title_uz
+
+
+async def _send_podcast_to_chat(
+    bot,
+    chat_id: int,
+    audio_bytes: bytes,
+    filename: str,
+    caption: str,
+    title_uz: str,
+) -> None:
+    audio_title = (title_uz or "Korean Dialogue Podcast")[:64]
+    performer = "HaruSori (InJoon & SunHi)"
+    if len(caption) <= 1024:
+        await _with_retry_after(
+            lambda: bot.send_audio(
+                chat_id=chat_id,
+                audio=io.BytesIO(audio_bytes),
+                filename=filename,
+                title=audio_title,
+                performer=performer,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        )
+        return
+
+    short_caption = (
+        f"🎧 <b>{html.escape(title_uz)}</b>\n"
+        "<i>Avval tinglang, so'ng pastdagi matnni tekshiring 👇</i>"
+    )
+    await _with_retry_after(
+        lambda: bot.send_audio(
+            chat_id=chat_id,
+            audio=io.BytesIO(audio_bytes),
+            filename=filename,
+            title=audio_title,
+            performer=performer,
+            caption=short_caption[:1024],
+            parse_mode=ParseMode.HTML,
+        )
+    )
+    await _with_retry_after(
+        lambda: bot.send_message(
+            chat_id=chat_id,
+            text=caption,
+            parse_mode=ParseMode.HTML,
+        )
+    )
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -713,27 +800,20 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
     try:
-        audio_bytes, filename, caption_html = await get_or_create_podcast(
+        audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
             user_id=None, force_refresh=True
         )
         quiz = await build_topik_quiz()
 
         for chat_id in subscribers:
             try:
-                await _with_retry_after(
-                    lambda cid=chat_id: context.bot.send_audio(
-                        chat_id=cid,
-                        audio=io.BytesIO(audio_bytes),
-                        filename=filename,
-                        title="Daily Korean Podcast (SNU 2B-3A)",
-                    )
-                )
-                await _with_retry_after(
-                    lambda cid=chat_id: context.bot.send_message(
-                        chat_id=cid,
-                        text=caption_html,
-                        parse_mode=ParseMode.HTML,
-                    )
+                await _send_podcast_to_chat(
+                    context.bot,
+                    chat_id,
+                    audio_bytes,
+                    filename,
+                    caption_html,
+                    title_uz,
                 )
                 await _with_retry_after(
                     lambda cid=chat_id: send_quiz_to_chat(context.bot, cid, quiz)
@@ -915,17 +995,21 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
     try:
-        audio_bytes, filename, caption_html = await get_or_create_podcast(
+        audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
             user_id=user_id, force_refresh=False
         )
-        await _with_retry_after(
-            lambda: update.message.reply_audio(
-                audio=io.BytesIO(audio_bytes),
-                filename=filename,
-                title="Korean Dialogue Podcast (InJoon & SunHi)",
-            )
+        await _send_podcast_to_chat(
+            context.bot,
+            update.effective_chat.id,
+            audio_bytes,
+            filename,
+            caption_html,
+            title_uz,
         )
-        await _with_retry_after(lambda: status.edit_text(caption_html, parse_mode=ParseMode.HTML))
+        try:
+            await status.delete()
+        except Exception:
+            pass
     except RetryAfter as exc:
         logger.warning("Podcast command hit Telegram RetryAfter: %ss", exc.retry_after)
         try:
