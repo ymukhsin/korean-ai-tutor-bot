@@ -137,10 +137,16 @@ PODCAST_TOPICS = [
 ]
 LAST_HEARTBEAT = time.monotonic()
 
-VOICE_FEMALE_PRIMARY = "ko-KR-YuJinNeural"
-VOICE_FEMALE_FALLBACK = "ko-KR-SunHiNeural"
-VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
-VOICE_MALE_FALLBACK = "ko-KR-InJoonNeural"
+# Edge TTS voices: one fixed voice per podcast host, so every sentence in a
+# turn is spoken by exactly the same voice.
+VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"  # InJoon
+VOICE_FEMALE_PRIMARY = "ko-KR-SunHiNeural"  # SunHi
+
+# (voice, rate, pitch) per speaker — applied once to a whole turn, never per sentence.
+EDGE_PODCAST_VOICE_CONFIG = {
+    True: (VOICE_MALE_PRIMARY, "-2%", "+0Hz"),   # InJoon
+    False: (VOICE_FEMALE_PRIMARY, "+0%", "+0Hz"),  # SunHi
+}
 
 COOLDOWN_SECONDS = 2.5
 KST = timezone(timedelta(hours=9))
@@ -417,19 +423,14 @@ async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) 
             os.remove(audio_path)
 
 
-async def _render_edge_line(
+async def _render_edge_audio(
     text: str,
-    is_male: bool,
+    voice: str,
     rate: str,
     pitch: str = "+0Hz",
 ) -> bytes:
-    voices = (
-        (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK)
-        if is_male
-        else (VOICE_FEMALE_PRIMARY, VOICE_FEMALE_FALLBACK)
-    )
     async with AUDIO_SEMAPHORE:
-        for voice in voices:
+        for attempt in range(2):
             try:
                 buf = io.BytesIO()
                 communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
@@ -439,27 +440,22 @@ async def _render_edge_line(
                 data = buf.getvalue()
                 if data:
                     return data
+                logger.warning("Edge voice %s returned empty audio (attempt %d).", voice, attempt + 1)
             except Exception as exc:
-                logger.warning("Edge voice %s failed (%s), trying next...", voice, exc)
+                logger.warning(
+                    "Edge voice %s failed (attempt %d/2): %s", voice, attempt + 1, exc
+                )
     return b""
 
 
 async def _render_edge_turn(clean_line: str, is_male: bool) -> bytes:
-    sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", clean_line.strip()) if s.strip()]
-    if not sentences:
+    """Synthesize an entire host turn with one voice in a single edge-tts call."""
+    turn_text = clean_line.strip()
+    if not turn_text:
         return b""
 
-    tasks = []
-    for sentence in sentences:
-        is_question = sentence.endswith("?")
-        if is_male:
-            rate, pitch = ("-1%", "+10Hz") if is_question else ("-2%", "+0Hz")
-        else:
-            rate, pitch = ("+2%", "+12Hz") if is_question else ("+0%", "+0Hz")
-        tasks.append(_render_edge_line(sentence, is_male, rate, pitch))
-
-    parts = await asyncio.gather(*tasks)
-    return b"".join(parts)
+    voice, rate, pitch = EDGE_PODCAST_VOICE_CONFIG[is_male]
+    return await _render_edge_audio(turn_text, voice, rate, pitch)
 
 
 def _build_gemini_podcast_script(exchanges: list[DialogueExchange]) -> str:
