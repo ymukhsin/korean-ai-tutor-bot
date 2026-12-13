@@ -43,17 +43,19 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 
-FAST_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.8-flash",
-]
-QUALITY_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.8-flash",
-]
+LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+FLASH_BACKUP_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash"]
+FAST_MODELS = LITE_MODELS + FLASH_BACKUP_MODELS
 MODEL_TIMEOUT_SECONDS = 10.0
+
+GEMINI_PACE_LOCK = asyncio.Lock()
+GEMINI_MIN_INTERVAL = 0.85
+_last_gemini_call = 0.0
+_lite_rr_index = 0
+
+EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
+CACHE_TTL_SECONDS = 3600.0
+CACHE_MAX_ITEMS = 200
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
@@ -198,6 +200,15 @@ async def safe_edit_html(message, raw_text: str) -> None:
         await message.edit_text(raw_text[:4000])
 
 
+def get_rotated_models(models: list[str]) -> list[str]:
+    global _lite_rr_index
+    if models is not FAST_MODELS or len(LITE_MODELS) <= 1:
+        return models
+    idx = _lite_rr_index % len(LITE_MODELS)
+    _lite_rr_index += 1
+    return LITE_MODELS[idx:] + LITE_MODELS[:idx] + FLASH_BACKUP_MODELS
+
+
 async def generate_with_fallback(
     contents,
     system_instruction: str,
@@ -206,6 +217,7 @@ async def generate_with_fallback(
     temperature: float = 0.35,
     max_output_tokens: int = 900,
 ):
+    global _last_gemini_call
     config_kwargs = {
         "system_instruction": system_instruction,
         "temperature": temperature,
@@ -218,8 +230,15 @@ async def generate_with_fallback(
     config = types.GenerateContentConfig(**config_kwargs)
     last_err = None
 
-    for model_name in models:
+    for model_name in get_rotated_models(models):
         try:
+            async with GEMINI_PACE_LOCK:
+                now = time.monotonic()
+                wait_for = GEMINI_MIN_INTERVAL - (now - _last_gemini_call)
+                if wait_for > 0:
+                    await asyncio.sleep(wait_for)
+                _last_gemini_call = time.monotonic()
+
             return await asyncio.wait_for(
                 client.aio.models.generate_content(
                     model=model_name,
@@ -230,7 +249,10 @@ async def generate_with_fallback(
             )
         except Exception as exc:
             last_err = exc
+            err_text = str(exc)
             logger.warning("Model %s skipped (%s), trying next...", model_name, type(exc).__name__)
+            if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                await asyncio.sleep(1.2)
 
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
@@ -352,7 +374,7 @@ async def build_morning_podcast() -> tuple[str, str]:
     res = await generate_with_fallback(
         contents=prompt,
         system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
-        models=QUALITY_MODELS,
+        models=FAST_MODELS,
         response_schema=MorningPodcast,
         temperature=0.75,
         max_output_tokens=1100,
@@ -645,6 +667,28 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     status_msg = await update.message.reply_text("⚡ Tahlil qilinmoqda...")
 
     try:
+        cache_key = None
+        if not update.message.photo and update.message.text:
+            plain_text = update.message.text.strip()
+            if plain_text and len(plain_text) <= 500:
+                cache_key = plain_text.lower()
+                cached = EXPLAIN_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_at, cached_explanation, cached_tts = cached
+                    if time.monotonic() - cached_at <= CACHE_TTL_SECONDS:
+                        await safe_edit_html(status_msg, cached_explanation)
+                        if cached_tts:
+                            asyncio.create_task(
+                                send_voice_background(
+                                    context.bot,
+                                    update.effective_chat.id,
+                                    cached_tts,
+                                    "Talaffuz (ko-KR)",
+                                )
+                            )
+                        return
+                    EXPLAIN_CACHE.pop(cache_key, None)
+
         async with MEDIA_SEMAPHORE:
             contents = []
             if update.message.photo:
@@ -667,6 +711,11 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
             )
 
         explanation, tts_text = parse_reply_and_tts(response.text or "")
+        if cache_key and explanation:
+            if cache_key not in EXPLAIN_CACHE and len(EXPLAIN_CACHE) >= CACHE_MAX_ITEMS:
+                EXPLAIN_CACHE.pop(next(iter(EXPLAIN_CACHE)), None)
+            EXPLAIN_CACHE[cache_key] = (time.monotonic(), explanation, tts_text)
+
         await safe_edit_html(status_msg, explanation)
 
         if tts_text:
@@ -742,8 +791,11 @@ async def post_init(application: Application) -> None:
         BotCommand("stop", "Kunlik podkast va testlarni to'xtatish"),
         BotCommand("resume", "Kunlik xabarlarni qayta yoqish"),
     ]
-    await application.bot.set_my_commands(commands)
-    logger.info("Telegram slash command menu registered.")
+    try:
+        await application.bot.set_my_commands(commands)
+        logger.info("Telegram slash command menu registered.")
+    except Exception as exc:
+        logger.warning("Failed to register Telegram slash command menu: %s", exc)
 
 
 def main() -> None:
@@ -780,8 +832,14 @@ def main() -> None:
     app.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
     )
-    logger.info("HaruSori bot polling started.")
-    app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
+    while True:
+        try:
+            logger.info("HaruSori bot polling started.")
+            app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
+            break
+        except Exception:
+            logger.exception("Polling crashed unexpectedly; restarting in 5 seconds...")
+            time.sleep(5)
 
 
 if __name__ == "__main__":
