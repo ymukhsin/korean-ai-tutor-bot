@@ -56,6 +56,7 @@ _lite_rr_index = 0
 EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
+LAST_HEARTBEAT = time.monotonic()
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
@@ -132,17 +133,29 @@ Formatting rules:
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
+    def _respond(self, include_body: bool) -> None:
+        if self.path == "/health" and (time.monotonic() - LAST_HEARTBEAT) > 120:
+            status, body = 503, b"STALLED"
+        else:
+            status, body = 200, b"OK"
+        self.send_response(status)
         self.end_headers()
-        self.wfile.write(b"OK")
+        if include_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._respond(include_body=True)
 
     def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
+        self._respond(include_body=False)
 
     def log_message(self, format, *args):
         return
+
+
+async def heartbeat_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global LAST_HEARTBEAT
+    LAST_HEARTBEAT = time.monotonic()
 
 
 def start_health_server() -> None:
@@ -163,6 +176,10 @@ def get_memory_mb() -> float:
 
 def check_cooldown(user_id: int) -> float:
     now = time.monotonic()
+    if len(user_last_request) > 500:
+        expired = [uid for uid, ts in user_last_request.items() if now - ts > 60.0]
+        for uid in expired:
+            user_last_request.pop(uid, None)
     last = user_last_request.get(user_id, 0.0)
     remaining = COOLDOWN_SECONDS - (now - last)
     if remaining > 0:
@@ -230,29 +247,45 @@ async def generate_with_fallback(
     config = types.GenerateContentConfig(**config_kwargs)
     last_err = None
 
-    for model_name in get_rotated_models(models):
-        try:
-            async with GEMINI_PACE_LOCK:
-                now = time.monotonic()
-                wait_for = GEMINI_MIN_INTERVAL - (now - _last_gemini_call)
-                if wait_for > 0:
-                    await asyncio.sleep(wait_for)
-                _last_gemini_call = time.monotonic()
+    for attempt_pass in range(2):
+        hit_rate_limit = False
+        for model_name in get_rotated_models(models):
+            try:
+                async with GEMINI_PACE_LOCK:
+                    now = time.monotonic()
+                    wait_for = GEMINI_MIN_INTERVAL - (now - _last_gemini_call)
+                    if wait_for > 0:
+                        await asyncio.sleep(wait_for)
+                    _last_gemini_call = time.monotonic()
 
-            return await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                ),
-                timeout=MODEL_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            last_err = exc
-            err_text = str(exc)
-            logger.warning("Model %s skipped (%s), trying next...", model_name, type(exc).__name__)
-            if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
-                await asyncio.sleep(1.2)
+                return await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=MODEL_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                last_err = exc
+                err_text = str(exc)
+                is_rate_limit = "429" in err_text or "RESOURCE_EXHAUSTED" in err_text
+                if is_rate_limit:
+                    hit_rate_limit = True
+                logger.warning(
+                    "Model %s skipped on pass %d (%s), trying next...",
+                    model_name,
+                    attempt_pass + 1,
+                    type(exc).__name__,
+                )
+                if is_rate_limit:
+                    await asyncio.sleep(1.0)
+
+        if attempt_pass == 0 and hit_rate_limit:
+            logger.warning("All models hit rate limits on pass 1; waiting 3.0s before pass 2...")
+            await asyncio.sleep(3.0)
+        else:
+            break
 
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
@@ -471,9 +504,16 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             os.remove(audio_path)
 
 
+async def _safe_upsert_subscriber(chat_id: int, first_name: str | None) -> None:
+    try:
+        await asyncio.to_thread(upsert_subscriber, chat_id, first_name)
+    except Exception as exc:
+        logger.warning("Background subscriber upsert failed for %s: %s", chat_id, exc)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
+    asyncio.create_task(_safe_upsert_subscriber(update.effective_chat.id, user.first_name))
 
     bot_username = context.bot.username or "HaruSoriBot"
     share_text = (
@@ -797,12 +837,21 @@ async def post_init(application: Application) -> None:
     except Exception as exc:
         logger.warning("Failed to register Telegram slash command menu: %s", exc)
 
+    if ADMIN_ID != 0:
+        try:
+            await application.bot.send_message(
+                chat_id=ADMIN_ID,
+                text="🟢 HaruSori ishga tushdi!",
+            )
+        except Exception as exc:
+            logger.warning("Failed to send startup admin ping: %s", exc)
+
 
 def main() -> None:
+    threading.Thread(target=start_health_server, daemon=True).start()
+
     init_db()
     logger.info("Neon database initialized.")
-
-    threading.Thread(target=start_health_server, daemon=True).start()
 
     app = (
         Application.builder()
@@ -814,6 +863,7 @@ def main() -> None:
         .build()
     )
 
+    app.job_queue.run_repeating(heartbeat_job, interval=30, first=5)
     app.job_queue.run_daily(
         daily_broadcast_job,
         time=dt_time(hour=8, minute=30, tzinfo=KST),
@@ -835,7 +885,7 @@ def main() -> None:
     while True:
         try:
             logger.info("HaruSori bot polling started.")
-            app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
+            app.run_polling(drop_pending_updates=False, bootstrap_retries=-1)
             break
         except Exception:
             logger.exception("Polling crashed unexpectedly; restarting in 5 seconds...")
