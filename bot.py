@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Literal
 from urllib.parse import quote
@@ -46,7 +47,9 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 FLASH_BACKUP_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash"]
 FAST_MODELS = LITE_MODELS + FLASH_BACKUP_MODELS
+TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"]
 MODEL_TIMEOUT_SECONDS = 10.0
+TTS_TIMEOUT_SECONDS = 35.0
 
 GEMINI_PACE_LOCK = asyncio.Lock()
 GEMINI_MIN_INTERVAL = 0.85
@@ -64,14 +67,6 @@ VOICE_MALE_FALLBACK = "ko-KR-InJoonNeural"
 
 COOLDOWN_SECONDS = 2.5
 KST = timezone(timedelta(hours=9))
-
-EMOTION_RATE: dict[str, str] = {
-    "excited": "+8%",
-    "surprised": "+6%",
-    "curious": "+5%",
-    "empathetic": "+1%",
-    "casual": "+5%",
-}
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
@@ -188,12 +183,35 @@ def check_cooldown(user_id: int) -> float:
     return 0.0
 
 
-def clean_for_tts(text: str) -> str:
-    cleaned = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", text.strip(), flags=re.I)
+SILENT_MP3_GAP = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 13
+CONNECTOR_PROSODY_RE = re.compile(
+    r"(는데|지만|거든요|잖아요|더라고요|사실|요즘|그래서)\s+(?=[가-힣A-Za-z0-9\"'“‘(])"
+)
+EMOTION_CUE: dict[str, str] = {
+    "excited": "[laughing] ",
+    "surprised": "[curious] ",
+    "curious": "[curious] ",
+    "empathetic": "[warmly] ",
+    "casual": "",
+}
+
+
+def format_korean_prosody(text: str) -> str:
+    cleaned = re.sub(r"\[[^\]]*\]", " ", text)
+    cleaned = re.sub(r"([.?!])\s*(?:\.{2,}|…)+", r"\1", cleaned)
+    cleaned = re.sub(r"(?:\.{2,}|…)+\s*$", ".", cleaned)
     cleaned = cleaned.replace("~", " ").replace("…", ", ").replace("...", ", ")
-    cleaned = re.sub(r"^(헐|휴|야|에이|아이고)[!?,.\s]+", "", cleaned)
+    cleaned = CONNECTOR_PROSODY_RE.sub(r"\1, ", cleaned)
+    cleaned = re.sub(r"\s+([,.?!])", r"\1", cleaned)
+    cleaned = re.sub(r",{2,}", ",", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def clean_for_tts(text: str) -> str:
+    cleaned = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", text.strip(), flags=re.I)
+    cleaned = re.sub(r"^(헐|휴|야|에이|아이고)[!?,.\s]+", "", cleaned)
+    return format_korean_prosody(cleaned)
 
 
 def to_safe_html(text: str) -> str:
@@ -226,6 +244,16 @@ def get_rotated_models(models: list[str]) -> list[str]:
     return LITE_MODELS[idx:] + LITE_MODELS[:idx] + FLASH_BACKUP_MODELS
 
 
+async def _pace_gemini_call() -> None:
+    global _last_gemini_call
+    async with GEMINI_PACE_LOCK:
+        now = time.monotonic()
+        wait_for = GEMINI_MIN_INTERVAL - (now - _last_gemini_call)
+        if wait_for > 0:
+            await asyncio.sleep(wait_for)
+        _last_gemini_call = time.monotonic()
+
+
 async def generate_with_fallback(
     contents,
     system_instruction: str,
@@ -234,7 +262,6 @@ async def generate_with_fallback(
     temperature: float = 0.35,
     max_output_tokens: int = 900,
 ):
-    global _last_gemini_call
     config_kwargs = {
         "system_instruction": system_instruction,
         "temperature": temperature,
@@ -251,12 +278,7 @@ async def generate_with_fallback(
         hit_rate_limit = False
         for model_name in get_rotated_models(models):
             try:
-                async with GEMINI_PACE_LOCK:
-                    now = time.monotonic()
-                    wait_for = GEMINI_MIN_INTERVAL - (now - _last_gemini_call)
-                    if wait_for > 0:
-                        await asyncio.sleep(wait_for)
-                    _last_gemini_call = time.monotonic()
+                await _pace_gemini_call()
 
                 return await asyncio.wait_for(
                     client.aio.models.generate_content(
@@ -290,10 +312,10 @@ async def generate_with_fallback(
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
 
-async def synthesize_korean(text: str, voice: str = VOICE_FEMALE) -> str:
+async def synthesize_korean(text: str, voice: str = VOICE_MALE_PRIMARY) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
-    communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate="+4%")
+    communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate="-4%")
     await communicate.save(tmp.name)
     return tmp.name
 
@@ -311,12 +333,17 @@ async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) 
             os.remove(audio_path)
 
 
-async def _render_edge_line(text: str, is_male: bool, rate: str) -> bytes:
+async def _render_edge_line(
+    text: str,
+    is_male: bool,
+    rate: str,
+    pitch: str = "+0Hz",
+) -> bytes:
     voices = (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK) if is_male else (VOICE_FEMALE,)
     for voice in voices:
         try:
             buf = io.BytesIO()
-            communicate = edge_tts.Communicate(text, voice, rate=rate)
+            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     buf.write(chunk["data"])
@@ -328,22 +355,109 @@ async def _render_edge_line(text: str, is_male: bool, rate: str) -> bytes:
     return b""
 
 
+def _build_gemini_podcast_script(exchanges: list[DialogueExchange]) -> str:
+    script_lines = []
+    for idx, turn in enumerate(exchanges):
+        for speaker, raw_line, emotion in (
+            ("InJoon", turn.injoon_korean, turn.injoon_emotion),
+            ("SunHi", turn.sunhi_korean, turn.sunhi_emotion),
+        ):
+            line = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", raw_line.strip(), flags=re.I)
+            line = line.replace("~", " ").replace("…", ", ").replace("...", ", ")
+            line = re.sub(r"\s+", " ", line).strip()
+            if not line:
+                continue
+            if "[" not in line:
+                line = f"{EMOTION_CUE.get(emotion, '')}{line}"
+            prefix = "[pause=0.3] " if (idx > 0 and speaker == "InJoon") else ""
+            script_lines.append(f"{speaker}: {prefix}{line}")
+    return "\n".join(script_lines)
+
+
+async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> str:
+    script = _build_gemini_podcast_script(exchanges)
+    if not script:
+        raise ValueError("Podkast skripti bo'sh.")
+
+    speech_config = types.SpeechConfig(
+        multi_speaker_voice_config=types.MultiSpeakerVoiceConfig(
+            speaker_voice_configs=[
+                types.SpeakerVoiceConfig(
+                    speaker="InJoon",
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
+                    ),
+                ),
+                types.SpeakerVoiceConfig(
+                    speaker="SunHi",
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Aoede")
+                    ),
+                ),
+            ]
+        )
+    )
+    tts_config = types.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=speech_config,
+    )
+
+    last_err = None
+    for model_name in TTS_MODELS:
+        try:
+            await _pace_gemini_call()
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model_name,
+                    contents=script,
+                    config=tts_config,
+                ),
+                timeout=TTS_TIMEOUT_SECONDS,
+            )
+            pcm_data = response.candidates[0].content.parts[0].inline_data.data
+            if not pcm_data:
+                raise ValueError(f"Empty audio payload from {model_name}")
+
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+            tmp.close()
+            try:
+                with wave.open(tmp.name, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(24000)
+                    wf.writeframes(pcm_data)
+            except Exception:
+                if os.path.exists(tmp.name):
+                    os.remove(tmp.name)
+                raise
+            return tmp.name
+        except Exception as exc:
+            last_err = exc
+            logger.warning("Gemini TTS model %s failed (%s), trying next...", model_name, exc)
+
+    raise RuntimeError(f"Gemini TTS unavailable: {last_err}")
+
+
 async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> str:
+    try:
+        return await _synthesize_gemini_podcast_wav(exchanges)
+    except Exception as exc:
+        logger.warning("Gemini multi-speaker TTS failed (%s); falling back to edge-tts.", exc)
+
     tasks = []
     for turn in exchanges:
         turns = (
-            (True, turn.injoon_korean, turn.injoon_emotion),
-            (False, turn.sunhi_korean, turn.sunhi_emotion),
+            (True, turn.injoon_korean, "-2%", "+0Hz"),
+            (False, turn.sunhi_korean, "+3%", "-3Hz"),
         )
-        for is_male, raw_line, emotion in turns:
+        for is_male, raw_line, rate, pitch in turns:
             clean_line = clean_for_tts(raw_line)
             if not clean_line:
                 continue
-            rate = EMOTION_RATE.get(emotion, "+5%")
-            tasks.append(_render_edge_line(clean_line, is_male, rate))
+            tasks.append(_render_edge_line(clean_line, is_male, rate, pitch))
 
     chunks = await asyncio.gather(*tasks)
-    audio_data = b"".join(chunks)
+    audio_data = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
     if not audio_data:
         raise ValueError("Podkast audiosi yaratilmadi.")
 
@@ -357,8 +471,10 @@ def format_podcast_html(podcast: MorningPodcast) -> str:
     lines = [f"🎧 <b>Kunlik Koreyscha Podkast: {html.escape(podcast.title_uz)}</b>\n"]
     for turn in podcast.exchanges:
         ij_kr = re.sub(r"^(InJoon|인준)\s*:\s*", "", turn.injoon_korean.strip(), flags=re.I)
+        ij_kr = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", ij_kr)).strip()
         ij_uz = re.sub(r"^(InJoon|Injun)\s*:\s*", "", turn.injoon_uzbek.strip(), flags=re.I)
         sh_kr = re.sub(r"^(SunHi|선희)\s*:\s*", "", turn.sunhi_korean.strip(), flags=re.I)
+        sh_kr = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", sh_kr)).strip()
         sh_uz = re.sub(r"^(SunHi|Sunhi)\s*:\s*", "", turn.sunhi_uzbek.strip(), flags=re.I)
 
         if ij_kr:
@@ -393,12 +509,13 @@ def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
 
 async def build_morning_podcast() -> tuple[str, str]:
     prompt = (
-        "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two university friends: "
+        "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
         "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
         "(cafe recommendations, exam week, part-time work, weekend plans, or local food). "
-        "IMPORTANT for natural TTS intonation: write smooth, complete spoken Korean sentences using expressive "
-        "conversational endings (-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?) and natural phrases like "
-        "'아, 진짜요?', '그러게요', '맞아요', '어머, 정말요?'. "
+        "Write warm, authentic spoken Korean sentences using natural conversational reactions "
+        "('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') and expressive conversational endings "
+        "(-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?). "
+        "You may lightly include inline vocal cues like [laughing] or [curious] where natural. "
         "NEVER use single-syllable comic interjections (like 헐, 휴, 에이, 야) and NEVER use '~' or '...' symbols, "
         "because TTS reads them robotically. "
         "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
@@ -476,6 +593,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         audio_path, caption_html = await build_morning_podcast()
         quiz = await build_topik_quiz()
+        ext = os.path.splitext(audio_path)[1].lstrip(".") or "mp3"
 
         with open(audio_path, "rb") as f:
             audio_bytes = f.read()
@@ -485,7 +603,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_audio(
                     chat_id=chat_id,
                     audio=io.BytesIO(audio_bytes),
-                    filename="morning_korean_podcast.mp3",
+                    filename=f"morning_korean_podcast.{ext}",
                     title="Daily Korean Podcast (SNU 2B-3A)",
                 )
                 await context.bot.send_message(
@@ -667,10 +785,11 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     audio_path = None
     try:
         audio_path, caption_html = await build_morning_podcast()
+        ext = os.path.splitext(audio_path)[1].lstrip(".") or "mp3"
         with open(audio_path, "rb") as audio_file:
             await update.message.reply_audio(
                 audio=audio_file,
-                filename="korean_podcast.mp3",
+                filename=f"korean_podcast.{ext}",
                 title="Korean Dialogue Podcast (InJoon & SunHi)",
             )
         await status.edit_text(caption_html, parse_mode=ParseMode.HTML)
