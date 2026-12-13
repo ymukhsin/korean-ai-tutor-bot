@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, time as dt_time, timedelta, timezone
+import gc
 import html
 import io
 import logging
@@ -20,6 +21,7 @@ from google.genai import types
 from pydantic import BaseModel
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -56,9 +58,50 @@ GEMINI_MIN_INTERVAL = 0.85
 _last_gemini_call = 0.0
 _lite_rr_index = 0
 
+class TTLCache:
+    def __init__(self, maxsize: int, ttl: float) -> None:
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._store: dict[str, tuple[float, object]] = {}
+
+    def _purge_expired(self, now: float) -> None:
+        expired = [k for k, (expires_at, _) in self._store.items() if now >= expires_at]
+        for k in expired:
+            self._store.pop(k, None)
+
+    def __contains__(self, key: str) -> bool:
+        return self.get(key) is not None
+
+    def get(self, key: str, default=None):
+        now = time.monotonic()
+        entry = self._store.get(key)
+        if entry is None:
+            return default
+        expires_at, value = entry
+        if now >= expires_at:
+            self._store.pop(key, None)
+            return default
+        return value
+
+    def __getitem__(self, key: str):
+        value = self.get(key)
+        if value is None and key not in self._store:
+            raise KeyError(key)
+        return value
+
+    def __setitem__(self, key: str, value) -> None:
+        now = time.monotonic()
+        self._purge_expired(now)
+        if key not in self._store and len(self._store) >= self.maxsize:
+            self._store.pop(next(iter(self._store)), None)
+        self._store[key] = (now + self.ttl, value)
+
+
 EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
+PODCAST_LOCK = asyncio.Lock()
+PODCAST_CACHE = TTLCache(maxsize=2, ttl=3600)  # 60-minute shared podcast cache
 LAST_HEARTBEAT = time.monotonic()
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
@@ -71,6 +114,7 @@ KST = timezone(timedelta(hours=9))
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
 MEDIA_SEMAPHORE = asyncio.Semaphore(4)
+AUDIO_SEMAPHORE = asyncio.Semaphore(3)  # Cap concurrent edge-tts streams
 MAX_VOICE_BYTES = 3 * 1024 * 1024  # 3 MB (~10 mins of OGG audio)
 
 EmotionType = Literal["excited", "surprised", "curious", "empathetic", "casual"]
@@ -315,9 +359,16 @@ async def generate_with_fallback(
 async def synthesize_korean(text: str, voice: str = VOICE_MALE_PRIMARY) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
-    communicate = edge_tts.Communicate(clean_for_tts(text), voice, rate="-4%")
-    await communicate.save(tmp.name)
-    return tmp.name
+    try:
+        async with AUDIO_SEMAPHORE:
+            spoken_text = format_korean_prosody(clean_for_tts(text))[:600]
+            communicate = edge_tts.Communicate(spoken_text, voice, rate="-4%")
+            await communicate.save(tmp.name)
+        return tmp.name
+    except Exception:
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+        raise
 
 
 async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) -> None:
@@ -340,18 +391,19 @@ async def _render_edge_line(
     pitch: str = "+0Hz",
 ) -> bytes:
     voices = (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK) if is_male else (VOICE_FEMALE,)
-    for voice in voices:
-        try:
-            buf = io.BytesIO()
-            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    buf.write(chunk["data"])
-            data = buf.getvalue()
-            if data:
-                return data
-        except Exception as exc:
-            logger.warning("Edge voice %s failed (%s), trying next...", voice, exc)
+    async with AUDIO_SEMAPHORE:
+        for voice in voices:
+            try:
+                buf = io.BytesIO()
+                communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        buf.write(chunk["data"])
+                data = buf.getvalue()
+                if data:
+                    return data
+            except Exception as exc:
+                logger.warning("Edge voice %s failed (%s), trying next...", voice, exc)
     return b""
 
 
@@ -374,7 +426,7 @@ def _build_gemini_podcast_script(exchanges: list[DialogueExchange]) -> str:
     return "\n".join(script_lines)
 
 
-async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> str:
+async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> bytes:
     script = _build_gemini_podcast_script(exchanges)
     if not script:
         raise ValueError("Podkast skripti bo'sh.")
@@ -418,19 +470,13 @@ async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> s
             if not pcm_data:
                 raise ValueError(f"Empty audio payload from {model_name}")
 
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-            tmp.close()
-            try:
-                with wave.open(tmp.name, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(24000)
-                    wf.writeframes(pcm_data)
-            except Exception:
-                if os.path.exists(tmp.name):
-                    os.remove(tmp.name)
-                raise
-            return tmp.name
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(pcm_data)
+            return wav_buf.getvalue()
         except Exception as exc:
             last_err = exc
             logger.warning("Gemini TTS model %s failed (%s), trying next...", model_name, exc)
@@ -438,9 +484,10 @@ async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> s
     raise RuntimeError(f"Gemini TTS unavailable: {last_err}")
 
 
-async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> str:
+async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> tuple[bytes, str]:
     try:
-        return await _synthesize_gemini_podcast_wav(exchanges)
+        wav_bytes = await _synthesize_gemini_podcast_wav(exchanges)
+        return wav_bytes, "harusori_podcast.wav"
     except Exception as exc:
         logger.warning("Gemini multi-speaker TTS failed (%s); falling back to edge-tts.", exc)
 
@@ -451,20 +498,17 @@ async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> str:
             (False, turn.sunhi_korean, "+3%", "-3Hz"),
         )
         for is_male, raw_line, rate, pitch in turns:
-            clean_line = clean_for_tts(raw_line)
+            clean_line = format_korean_prosody(clean_for_tts(raw_line))
             if not clean_line:
                 continue
             tasks.append(_render_edge_line(clean_line, is_male, rate, pitch))
 
     chunks = await asyncio.gather(*tasks)
-    audio_data = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
-    if not audio_data:
+    mp3_bytes = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
+    if not mp3_bytes:
         raise ValueError("Podkast audiosi yaratilmadi.")
 
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    tmp.write(audio_data)
-    tmp.close()
-    return tmp.name
+    return mp3_bytes, "harusori_podcast.mp3"
 
 
 def format_podcast_html(podcast: MorningPodcast) -> str:
@@ -507,32 +551,52 @@ def parse_reply_and_tts(raw_text: str) -> tuple[str, str]:
     return "\n".join(body_lines).strip(), tts_line
 
 
-async def build_morning_podcast() -> tuple[str, str]:
-    prompt = (
-        "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
-        "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
-        "(cafe recommendations, exam week, part-time work, weekend plans, or local food). "
-        "Write warm, authentic spoken Korean sentences using natural conversational reactions "
-        "('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') and expressive conversational endings "
-        "(-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?). "
-        "You may lightly include inline vocal cues like [laughing] or [curious] where natural. "
-        "NEVER use single-syllable comic interjections (like 헐, 휴, 에이, 야) and NEVER use '~' or '...' symbols, "
-        "because TTS reads them robotically. "
-        "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
-        "formatted as `koreyscha — o'zbekcha ma'nosi`."
-    )
-    res = await generate_with_fallback(
-        contents=prompt,
-        system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
-        models=FAST_MODELS,
-        response_schema=MorningPodcast,
-        temperature=0.75,
-        max_output_tokens=1100,
-    )
-    podcast = MorningPodcast.model_validate_json(res.text)
-    audio_path = await synthesize_podcast_audio(podcast.exchanges)
-    caption_html = format_podcast_html(podcast)
-    return audio_path, caption_html
+async def _with_retry_after(call_fn):
+    try:
+        return await call_fn()
+    except RetryAfter as exc:
+        wait_sec = min(float(exc.retry_after) + 0.5, 30.0)
+        logger.warning("Telegram RetryAfter hit; sleeping %.1fs before retry...", wait_sec)
+        await asyncio.sleep(wait_sec)
+        return await call_fn()
+
+
+async def get_or_create_podcast(force_refresh: bool = False) -> tuple[bytes, str, str]:
+    if not force_refresh and "latest" in PODCAST_CACHE:
+        return PODCAST_CACHE["latest"]
+
+    async with PODCAST_LOCK:
+        if not force_refresh and "latest" in PODCAST_CACHE:
+            return PODCAST_CACHE["latest"]
+
+        prompt = (
+            "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
+            "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
+            "(cafe recommendations, exam week, part-time work, weekend plans, or local food). "
+            "Write warm, authentic spoken Korean sentences using natural conversational reactions "
+            "('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') and expressive conversational endings "
+            "(-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?). "
+            "You may lightly include inline vocal cues like [laughing], [curious], or [warmly] where natural. "
+            "NEVER use single-syllable comic interjections (like 헐, 휴, 에이, 야) and NEVER use '~' or '...' symbols, "
+            "because TTS reads them robotically. "
+            "For every line, provide both the Korean sentence and a natural Uzbek translation, plus 4 key vocabulary items "
+            "formatted as `koreyscha — o'zbekcha ma'nosi`."
+        )
+        res = await generate_with_fallback(
+            contents=prompt,
+            system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
+            models=FAST_MODELS,
+            response_schema=MorningPodcast,
+            temperature=0.75,
+            max_output_tokens=1100,
+        )
+        podcast = MorningPodcast.model_validate_json(res.text)
+        audio_bytes, filename = await synthesize_podcast_audio(podcast.exchanges)
+        caption = format_podcast_html(podcast)
+        result = (audio_bytes, filename, caption)
+        PODCAST_CACHE["latest"] = result
+        gc.collect()
+        return result
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -589,37 +653,35 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
-    audio_path = None
     try:
-        audio_path, caption_html = await build_morning_podcast()
+        audio_bytes, filename, caption_html = await get_or_create_podcast(force_refresh=True)
         quiz = await build_topik_quiz()
-        ext = os.path.splitext(audio_path)[1].lstrip(".") or "mp3"
-
-        with open(audio_path, "rb") as f:
-            audio_bytes = f.read()
 
         for chat_id in subscribers:
             try:
-                await context.bot.send_audio(
-                    chat_id=chat_id,
-                    audio=io.BytesIO(audio_bytes),
-                    filename=f"morning_korean_podcast.{ext}",
-                    title="Daily Korean Podcast (SNU 2B-3A)",
+                await _with_retry_after(
+                    lambda cid=chat_id: context.bot.send_audio(
+                        chat_id=cid,
+                        audio=io.BytesIO(audio_bytes),
+                        filename=filename,
+                        title="Daily Korean Podcast (SNU 2B-3A)",
+                    )
                 )
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=caption_html,
-                    parse_mode=ParseMode.HTML,
+                await _with_retry_after(
+                    lambda cid=chat_id: context.bot.send_message(
+                        chat_id=cid,
+                        text=caption_html,
+                        parse_mode=ParseMode.HTML,
+                    )
                 )
-                await send_quiz_to_chat(context.bot, chat_id, quiz)
+                await _with_retry_after(
+                    lambda cid=chat_id: send_quiz_to_chat(context.bot, cid, quiz)
+                )
                 await asyncio.sleep(0.1)
             except Exception as user_exc:
                 logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
     except Exception:
         logger.exception("Daily broadcast generation failed")
-    finally:
-        if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
 
 
 async def _safe_upsert_subscriber(chat_id: int, first_name: str | None) -> None:
@@ -782,23 +844,27 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
-    audio_path = None
     try:
-        audio_path, caption_html = await build_morning_podcast()
-        ext = os.path.splitext(audio_path)[1].lstrip(".") or "mp3"
-        with open(audio_path, "rb") as audio_file:
-            await update.message.reply_audio(
-                audio=audio_file,
-                filename=f"korean_podcast.{ext}",
+        audio_bytes, filename, caption_html = await get_or_create_podcast(force_refresh=False)
+        await _with_retry_after(
+            lambda: update.message.reply_audio(
+                audio=io.BytesIO(audio_bytes),
+                filename=filename,
                 title="Korean Dialogue Podcast (InJoon & SunHi)",
             )
-        await status.edit_text(caption_html, parse_mode=ParseMode.HTML)
+        )
+        await _with_retry_after(lambda: status.edit_text(caption_html, parse_mode=ParseMode.HTML))
+    except RetryAfter as exc:
+        logger.warning("Podcast command hit Telegram RetryAfter: %ss", exc.retry_after)
+        try:
+            await status.edit_text(
+                f"Telegram cheklovi tufayli biroz kuting ({exc.retry_after} soniya) va qayta urining."
+            )
+        except Exception:
+            pass
     except Exception as exc:
         logger.exception("Podcast command failed")
         await status.edit_text(f"Xatolik yuz berdi: {exc}")
-    finally:
-        if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
 
 
 async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
