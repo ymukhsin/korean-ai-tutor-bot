@@ -1,14 +1,17 @@
 import asyncio
+from collections import deque
 from datetime import datetime, time as dt_time, timedelta, timezone
 import gc
 import html
 import io
 import logging
 import os
+import random
 import re
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Literal
@@ -102,6 +105,36 @@ CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
 PODCAST_LOCK = asyncio.Lock()
 PODCAST_CACHE = TTLCache(maxsize=2, ttl=3600)  # 60-minute shared podcast cache
+RECENT_PODCAST_TOPICS: deque[str] = deque(maxlen=10)
+PODCAST_USER_COOLDOWN: dict[int, float] = {}
+PODCAST_COOLDOWN_SECONDS = 15.0
+PODCAST_TOPICS = [
+    "Buying or selling secondhand furniture on Karrot Market (당근마켓) and meeting at a subway exit",
+    "Visiting a Korean pharmacy (약국) to explain seasonal allergy and cold symptoms",
+    "Searching for a studio apartment (원룸) in Seoul and comparing 보증금 and 관리비",
+    "Navigating strict Korean apartment recycling and food waste rules (분리수거 / 음식물 쓰레기)",
+    "Booking last-minute KTX tickets for a weekend food trip to Jeonju or Busan",
+    "Ordering late-night Korean delivery food (배달 앱) and arguing playfully over who pays (더치페이)",
+    "Preparing for a Korean part-time job or internship interview (면접) and practicing self-introductions",
+    "Going to a Korean sauna (찜질방) for the first time, eating smoked eggs and sikhye",
+    "Singing at a coin karaoke (코인노래방) to relieve stress after midterm exams",
+    "Cheering at a Korean baseball game (야구장) while eating chimaek (치맥)",
+    "Returning or exchanging a wrong online delivery package (택배 반품) at a convenience store",
+    "Visiting a Korean hair salon (미용실) and trying to explain the exact haircut style you want",
+    "Studying at a 24-hour Korean study cafe (스터디카페) and whisper-etiquette rules",
+    "Hiking Bukhansan on a Sunday morning and eating pajeon and makgeolli at the base",
+    "Getting confused by Seoul subway express lines and transfer gates (환승) during rush hour",
+    "Attending a friend's Korean wedding (결혼식) and figuring out how much congratulatory money (축의금) to give",
+    "Joining a weekend Han River running crew (러닝크루) and buying running gear",
+    "Cooking kimchi jjigae at home for the first time and realizing a key ingredient is missing",
+    "Comparing viral Korean convenience store (편의점) snack and drink combinations",
+    "Dealing with noisy upstairs neighbors (층간소음) politely in a Korean villa",
+    "Choosing thoughtful gifts for Parents' Day (어버이날) or Chuseok on a student budget",
+    "Opening a Korean bank account and setting up mobile banking authentication (인증서)",
+    "Debating the ending of a trending Korean drama or movie without spoiling it",
+    "Losing a wireless earbud on the bus and calling the lost-and-found center (분실물 센터)",
+    "Planning a surprise birthday party at a photobooth (인생네컷) and cake shop",
+]
 LAST_HEARTBEAT = time.monotonic()
 
 VOICE_FEMALE = "ko-KR-SunHiNeural"
@@ -213,17 +246,23 @@ def get_memory_mb() -> float:
         return 0.0
 
 
-def check_cooldown(user_id: int) -> float:
+def check_cooldown(
+    user_id: int,
+    store: dict[int, float] | None = None,
+    cooldown: float = COOLDOWN_SECONDS,
+) -> float:
+    if store is None:
+        store = user_last_request
     now = time.monotonic()
-    if len(user_last_request) > 500:
-        expired = [uid for uid, ts in user_last_request.items() if now - ts > 60.0]
+    if len(store) > 500:
+        expired = [uid for uid, ts in store.items() if now - ts > 60.0]
         for uid in expired:
-            user_last_request.pop(uid, None)
-    last = user_last_request.get(user_id, 0.0)
-    remaining = COOLDOWN_SECONDS - (now - last)
+            store.pop(uid, None)
+    last = store.get(user_id, 0.0)
+    remaining = cooldown - (now - last)
     if remaining > 0:
         return remaining
-    user_last_request[user_id] = now
+    store[user_id] = now
     return 0.0
 
 
@@ -561,18 +600,33 @@ async def _with_retry_after(call_fn):
         return await call_fn()
 
 
-async def get_or_create_podcast(force_refresh: bool = False) -> tuple[bytes, str, str]:
-    if not force_refresh and "latest" in PODCAST_CACHE:
-        return PODCAST_CACHE["latest"]
+async def get_or_create_podcast(
+    user_id: int | None = None,
+    force_refresh: bool = False,
+) -> tuple[bytes, str, str]:
+    cached = None if force_refresh else PODCAST_CACHE.get("latest")
+    if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
+        if user_id is not None:
+            cached["heard_users"].add(user_id)
+        return cached["audio_bytes"], cached["filename"], cached["caption"]
 
     async with PODCAST_LOCK:
-        if not force_refresh and "latest" in PODCAST_CACHE:
-            return PODCAST_CACHE["latest"]
+        cached = None if force_refresh else PODCAST_CACHE.get("latest")
+        if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
+            if user_id is not None:
+                cached["heard_users"].add(user_id)
+            return cached["audio_bytes"], cached["filename"], cached["caption"]
+
+        available = [t for t in PODCAST_TOPICS if t not in RECENT_PODCAST_TOPICS] or PODCAST_TOPICS
+        topic = random.choice(available)
+        RECENT_PODCAST_TOPICS.append(topic)
 
         prompt = (
-            "Create a natural, flowing 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
-            "InJoon (male) and SunHi (female), at an SNU 2B–3A level about everyday life in Korea "
-            "(cafe recommendations, exam week, part-time work, weekend plans, or local food). "
+            f"Create a lively, natural 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
+            f"InJoon (male) and SunHi (female), at an SNU 2B–3A level specifically centered on this scenario:\n"
+            f"TOPIC: {topic}\n\n"
+            "Include a playful disagreement, unexpected surprise, or funny twist directly tied to the topic. "
+            "Do NOT include generic 'how is the weather' or 'let's go to a cafe' filler unless the topic specifically calls for it. "
             "Write warm, authentic spoken Korean sentences using natural conversational reactions "
             "('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') and expressive conversational endings "
             "(-거든요, -잖아요, -더라고요, -네요, -나 봐요, -ㄹ까요?). "
@@ -587,16 +641,21 @@ async def get_or_create_podcast(force_refresh: bool = False) -> tuple[bytes, str
             system_instruction="You are a Korean curriculum creator for Uzbek learners writing clean, natural Uzbek.",
             models=FAST_MODELS,
             response_schema=MorningPodcast,
-            temperature=0.75,
+            temperature=0.85,
             max_output_tokens=1100,
         )
         podcast = MorningPodcast.model_validate_json(res.text)
         audio_bytes, filename = await synthesize_podcast_audio(podcast.exchanges)
         caption = format_podcast_html(podcast)
-        result = (audio_bytes, filename, caption)
-        PODCAST_CACHE["latest"] = result
+        PODCAST_CACHE["latest"] = {
+            "id": uuid.uuid4().hex[:8],
+            "audio_bytes": audio_bytes,
+            "filename": filename,
+            "caption": caption,
+            "heard_users": {user_id} if user_id is not None else set(),
+        }
         gc.collect()
-        return result
+        return audio_bytes, filename, caption
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -654,7 +713,9 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
     try:
-        audio_bytes, filename, caption_html = await get_or_create_podcast(force_refresh=True)
+        audio_bytes, filename, caption_html = await get_or_create_podcast(
+            user_id=None, force_refresh=True
+        )
         quiz = await build_topik_quiz()
 
         for chat_id in subscribers:
@@ -840,14 +901,23 @@ async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    wait = check_cooldown(update.effective_user.id)
+    user_id = update.effective_user.id
+    wait = check_cooldown(
+        user_id,
+        store=PODCAST_USER_COOLDOWN,
+        cooldown=PODCAST_COOLDOWN_SECONDS,
+    )
     if wait > 0:
-        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        await update.message.reply_text(
+            f"⏳ Yangi podkast olish uchun biroz kuting ({wait:.0f} soniya)..."
+        )
         return
 
     status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
     try:
-        audio_bytes, filename, caption_html = await get_or_create_podcast(force_refresh=False)
+        audio_bytes, filename, caption_html = await get_or_create_podcast(
+            user_id=user_id, force_refresh=False
+        )
         await _with_retry_after(
             lambda: update.message.reply_audio(
                 audio=io.BytesIO(audio_bytes),
