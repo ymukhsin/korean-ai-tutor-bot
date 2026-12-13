@@ -137,7 +137,8 @@ PODCAST_TOPICS = [
 ]
 LAST_HEARTBEAT = time.monotonic()
 
-VOICE_FEMALE = "ko-KR-SunHiNeural"
+VOICE_FEMALE_PRIMARY = "ko-KR-YuJinNeural"
+VOICE_FEMALE_FALLBACK = "ko-KR-SunHiNeural"
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"
 VOICE_MALE_FALLBACK = "ko-KR-InJoonNeural"
 
@@ -270,13 +271,6 @@ SILENT_MP3_GAP = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 13
 CONNECTOR_PROSODY_RE = re.compile(
     r"(는데|지만|거든요|잖아요|더라고요|사실|요즘|그래서)\s+(?=[가-힣A-Za-z0-9\"'“‘(])"
 )
-EMOTION_CUE: dict[str, str] = {
-    "excited": "[laughing] ",
-    "surprised": "[curious] ",
-    "curious": "[curious] ",
-    "empathetic": "[warmly] ",
-    "casual": "",
-}
 
 
 def format_korean_prosody(text: str) -> str:
@@ -429,7 +423,11 @@ async def _render_edge_line(
     rate: str,
     pitch: str = "+0Hz",
 ) -> bytes:
-    voices = (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK) if is_male else (VOICE_FEMALE,)
+    voices = (
+        (VOICE_MALE_PRIMARY, VOICE_MALE_FALLBACK)
+        if is_male
+        else (VOICE_FEMALE_PRIMARY, VOICE_FEMALE_FALLBACK)
+    )
     async with AUDIO_SEMAPHORE:
         for voice in voices:
             try:
@@ -446,23 +444,45 @@ async def _render_edge_line(
     return b""
 
 
+async def _render_edge_turn(clean_line: str, is_male: bool) -> bytes:
+    sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", clean_line.strip()) if s.strip()]
+    if not sentences:
+        return b""
+
+    tasks = []
+    for sentence in sentences:
+        is_question = sentence.endswith("?")
+        if is_male:
+            rate, pitch = ("-1%", "+10Hz") if is_question else ("-2%", "+0Hz")
+        else:
+            rate, pitch = ("+2%", "+12Hz") if is_question else ("+0%", "+0Hz")
+        tasks.append(_render_edge_line(sentence, is_male, rate, pitch))
+
+    parts = await asyncio.gather(*tasks)
+    return b"".join(parts)
+
+
 def _build_gemini_podcast_script(exchanges: list[DialogueExchange]) -> str:
     script_lines = []
-    for idx, turn in enumerate(exchanges):
-        for speaker, raw_line, emotion in (
-            ("InJoon", turn.injoon_korean, turn.injoon_emotion),
-            ("SunHi", turn.sunhi_korean, turn.sunhi_emotion),
+    for turn in exchanges:
+        for speaker, raw_line in (
+            ("InJoon", turn.injoon_korean),
+            ("SunHi", turn.sunhi_korean),
         ):
             line = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", raw_line.strip(), flags=re.I)
+            line = re.sub(r"\[[^\]]*\]", " ", line)
             line = line.replace("~", " ").replace("…", ", ").replace("...", ", ")
+            line = re.sub(r"\s+([,.?!])", r"\1", line)
             line = re.sub(r"\s+", " ", line).strip()
-            if not line:
-                continue
-            if "[" not in line:
-                line = f"{EMOTION_CUE.get(emotion, '')}{line}"
-            prefix = "[pause=0.3] " if (idx > 0 and speaker == "InJoon") else ""
-            script_lines.append(f"{speaker}: {prefix}{line}")
-    return "\n".join(script_lines)
+            if line:
+                script_lines.append(f"{speaker}: {line}")
+    if not script_lines:
+        return ""
+    header = (
+        "Read this Korean conversation warmly and naturally like two 20-something friends in Seoul, "
+        "with clear rising pitch at the end of every question (?):\n\n"
+    )
+    return header + "\n".join(script_lines)
 
 
 async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> bytes:
@@ -530,19 +550,17 @@ async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> tuple[b
     except Exception as exc:
         logger.warning("Gemini multi-speaker TTS failed (%s); falling back to edge-tts.", exc)
 
-    tasks = []
+    turn_tasks = []
     for turn in exchanges:
-        turns = (
-            (True, turn.injoon_korean, "-2%", "+0Hz"),
-            (False, turn.sunhi_korean, "+3%", "-3Hz"),
-        )
-        for is_male, raw_line, rate, pitch in turns:
+        for is_male, raw_line in (
+            (True, turn.injoon_korean),
+            (False, turn.sunhi_korean),
+        ):
             clean_line = format_korean_prosody(clean_for_tts(raw_line))
-            if not clean_line:
-                continue
-            tasks.append(_render_edge_line(clean_line, is_male, rate, pitch))
+            if clean_line:
+                turn_tasks.append(_render_edge_turn(clean_line, is_male))
 
-    chunks = await asyncio.gather(*tasks)
+    chunks = await asyncio.gather(*turn_tasks)
     mp3_bytes = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
     if not mp3_bytes:
         raise ValueError("Podkast audiosi yaratilmadi.")
@@ -669,7 +687,7 @@ async def get_or_create_podcast(
             "3. Every single Korean word or expression listed in `key_vocab_uz` MUST actually appear verbatim (or in conjugated form) inside `injoon_korean` or `sunhi_korean`.\n"
             "4. Write clean, grammatically accurate, typo-free Uzbek translations in `title_uz`, `injoon_uzbek`, `sunhi_uzbek`, and `key_vocab_uz` (for example, write `Shunday-a.`, never `Shundau-ya.`).\n"
             "5. Include a playful disagreement, unexpected surprise, or funny twist directly tied to the topic, and avoid generic 'how is the weather / let's go to a cafe' filler unless the topic specifically calls for it.\n"
-            "6. You may lightly include inline vocal cues like [laughing], [curious], or [warmly] where natural, and NEVER use single-syllable comic interjections (헐, 휴, 에이, 야) or '~' / '...' symbols.\n"
+            "6. For questions, prefer unmistakable Korean question endings (`-나요?`, `-은가요?`, `-을까요?`, `-죠?`, `-어때요?`) over ambiguous `-아/어요?` endings whenever natural. NEVER use single-syllable comic interjections (헐, 휴, 에이, 야), `[bracket]` tags, or '~' / '...' symbols.\n"
             "7. Provide 4 key vocabulary items formatted as `koreyscha — o'zbekcha ma'nosi`."
         )
         res = await generate_with_fallback(
