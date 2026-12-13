@@ -719,6 +719,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/podcast — Yangi 2 kishilik koreyscha podkast\n"
         "/quiz — Yangi TOPIK II test savoli\n"
         "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
+        "💬 <b>Savol, taklif yoki xatolik bo'lsa:</b> @harusori_support_bot"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
@@ -792,7 +793,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /quiz — Hoziroq TOPIK II test savolini yechish\n"
         "• /stop — Kunlik avtomatik xabarlarni to'xtatish\n"
         "• /resume — Kunlik avtomatik xabarlarni qayta yoqish\n"
-        "• /help — Ushbu qo'llanmani ko'rish"
+        "• /help — Ushbu qo'llanmani ko'rish\n\n"
+        "💬 <b>Texnik yordam va aloqa:</b> @harusori_support_bot"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
