@@ -27,6 +27,7 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -104,7 +105,7 @@ EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
 PODCAST_LOCK = asyncio.Lock()
-PODCAST_CACHE = TTLCache(maxsize=2, ttl=3600)  # 60-minute shared podcast cache
+PODCAST_CACHE = TTLCache(maxsize=4, ttl=3600)  # 60-minute level-keyed podcast cache
 RECENT_PODCAST_TOPICS: deque[str] = deque(maxlen=10)
 PODCAST_USER_COOLDOWN: dict[int, float] = {}
 PODCAST_COOLDOWN_SECONDS = 15.0
@@ -142,10 +143,20 @@ LAST_HEARTBEAT = time.monotonic()
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"  # InJoon
 VOICE_FEMALE_PRIMARY = "ko-KR-SunHiNeural"  # SunHi
 
-# (voice, rate, pitch) per speaker — applied once to a whole turn, never per sentence.
+# (voice, rate, pitch) per level & speaker — applied once to a whole turn, never per sentence.
 EDGE_PODCAST_VOICE_CONFIG = {
-    True: (VOICE_MALE_PRIMARY, "-2%", "+0Hz"),   # InJoon
-    False: (VOICE_FEMALE_PRIMARY, "+0%", "+0Hz"),  # SunHi
+    "beginner": {
+        True: (VOICE_MALE_PRIMARY, "-12%", "+0Hz"),   # InJoon (slower for 1B-2A)
+        False: (VOICE_FEMALE_PRIMARY, "-10%", "+0Hz"),  # SunHi (slower for 1B-2A)
+    },
+    "intermediate": {
+        True: (VOICE_MALE_PRIMARY, "-2%", "+0Hz"),   # InJoon
+        False: (VOICE_FEMALE_PRIMARY, "+0%", "+0Hz"),  # SunHi
+    },
+}
+PODCAST_LEVEL_BADGE = {
+    "beginner": "[Beginner 1B–2A]",
+    "intermediate": "[Intermediate 2B–3A]",
 }
 
 COOLDOWN_SECONDS = 2.5
@@ -448,13 +459,18 @@ async def _render_edge_audio(
     return b""
 
 
-async def _render_edge_turn(clean_line: str, is_male: bool) -> bytes:
+async def _render_edge_turn(
+    clean_line: str,
+    is_male: bool,
+    level: str = "intermediate",
+) -> bytes:
     """Synthesize an entire host turn with one voice in a single edge-tts call."""
     turn_text = clean_line.strip()
     if not turn_text:
         return b""
 
-    voice, rate, pitch = EDGE_PODCAST_VOICE_CONFIG[is_male]
+    level_cfg = EDGE_PODCAST_VOICE_CONFIG.get(level, EDGE_PODCAST_VOICE_CONFIG["intermediate"])
+    voice, rate, pitch = level_cfg[is_male]
     return await _render_edge_audio(turn_text, voice, rate, pitch)
 
 
@@ -539,7 +555,10 @@ async def _synthesize_gemini_podcast_wav(exchanges: list[DialogueExchange]) -> b
     raise RuntimeError(f"Gemini TTS unavailable: {last_err}")
 
 
-async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> tuple[bytes, str]:
+async def synthesize_podcast_audio(
+    exchanges: list[DialogueExchange],
+    level: str = "intermediate",
+) -> tuple[bytes, str]:
     try:
         wav_bytes = await _synthesize_gemini_podcast_wav(exchanges)
         return wav_bytes, "harusori_podcast.wav"
@@ -554,7 +573,7 @@ async def synthesize_podcast_audio(exchanges: list[DialogueExchange]) -> tuple[b
         ):
             clean_line = format_korean_prosody(clean_for_tts(raw_line))
             if clean_line:
-                turn_tasks.append(_render_edge_turn(clean_line, is_male))
+                turn_tasks.append(_render_edge_turn(clean_line, is_male, level))
 
     chunks = await asyncio.gather(*turn_tasks)
     mp3_bytes = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
@@ -645,8 +664,10 @@ def _sanitize_podcast_dialogue(podcast: MorningPodcast) -> None:
 async def get_or_create_podcast(
     user_id: int | None = None,
     force_refresh: bool = False,
+    level: str = "intermediate",
 ) -> tuple[bytes, str, str, str]:
-    cached = None if force_refresh else PODCAST_CACHE.get("latest")
+    level = "beginner" if level == "beginner" else "intermediate"
+    cached = None if force_refresh else PODCAST_CACHE.get(level)
     if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
         if user_id is not None:
             cached["heard_users"].add(user_id)
@@ -658,7 +679,7 @@ async def get_or_create_podcast(
         )
 
     async with PODCAST_LOCK:
-        cached = None if force_refresh else PODCAST_CACHE.get("latest")
+        cached = None if force_refresh else PODCAST_CACHE.get(level)
         if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
             if user_id is not None:
                 cached["heard_users"].add(user_id)
@@ -673,13 +694,26 @@ async def get_or_create_podcast(
         topic = random.choice(available)
         RECENT_PODCAST_TOPICS.append(topic)
 
+        if level == "beginner":
+            level_spec = (
+                "a short, easy SNU 1B–2A beginner Korean conversation (4 to 6 exchanges, short clear sentences, "
+                "basic everyday vocabulary, and simple grammar like `-고`, `-아서/어서`, `-을 수 있다`, `-고 싶다`, `-(으)세요`; "
+                "do NOT use advanced idioms or `-거든요` / `-더라고요`)"
+            )
+        else:
+            level_spec = (
+                "a lively, natural 3-to-4 exchange (6-to-8 line) SNU 2B–3A intermediate Korean conversation "
+                "using natural conversational reactions ('진짜요?', '그러게요', '아, 맞아요', '어머, 정말요?') "
+                "and expressive conversational endings (`-거든요`, `-잖아요`, `-더라고요`, `-네요`, `-나 봐요`, `-ㄹ까요?`)"
+            )
+
         prompt = (
-            f"Create a lively, natural 3-to-4 exchange (6-to-8 line) Korean conversation between two 20-something Seoul friends: "
-            f"InJoon (male) and SunHi (female), at an SNU 2B–3A level specifically centered on this scenario:\n"
+            f"Create {level_spec} between two 20-something Seoul friends: InJoon (male) and SunHi (female), "
+            f"specifically centered on this scenario:\n"
             f"TOPIC: {topic}\n\n"
             "STRICT LANGUAGE & REGISTER RULES:\n"
             "1. `injoon_korean` and `sunhi_korean` MUST contain 100% pure Korean Hangul (only standard numerals/acronyms like KTX, SNS, AI, TOPIK, PC방, 7시 are allowed — NEVER mix Uzbek, English, or any Latin words like 'chiptasi' into the Korean lines).\n"
-            "2. Keep ONE consistent polite speech register (`해요체`: `-아/어요`, `-거든요`, `-잖아요`, `-더라고요`) throughout the entire conversation and have them address each other strictly as `선희 씨` and `인준 씨` (NEVER mix casual `선희야` or `인준아` with `-요` endings).\n"
+            "2. Keep ONE consistent polite speech register (`해요체`: `-아/어요`, `-세요`, etc.) throughout the entire conversation and have them address each other strictly as `선희 씨` and `인준 씨` (NEVER mix casual `선희야` or `인준아` with `-요` endings).\n"
             "3. Every single Korean word or expression listed in `key_vocab_uz` MUST actually appear verbatim (or in conjugated form) inside `injoon_korean` or `sunhi_korean`.\n"
             "4. Write clean, grammatically accurate, typo-free Uzbek translations in `title_uz`, `injoon_uzbek`, `sunhi_uzbek`, and `key_vocab_uz` (for example, write `Shunday-a.`, never `Shundau-ya.`).\n"
             "5. Include a playful disagreement, unexpected surprise, or funny twist directly tied to the topic, and avoid generic 'how is the weather / let's go to a cafe' filler unless the topic specifically calls for it.\n"
@@ -696,10 +730,13 @@ async def get_or_create_podcast(
         )
         podcast = MorningPodcast.model_validate_json(res.text)
         _sanitize_podcast_dialogue(podcast)
-        audio_bytes, filename = await synthesize_podcast_audio(podcast.exchanges)
+        badge = PODCAST_LEVEL_BADGE[level]
+        raw_title = podcast.title_uz.strip()
+        title_uz = raw_title if raw_title.startswith(badge) else f"{badge} {raw_title}"
+        podcast.title_uz = title_uz
+        audio_bytes, filename = await synthesize_podcast_audio(podcast.exchanges, level=level)
         caption = format_podcast_html(podcast)
-        title_uz = podcast.title_uz.strip()
-        PODCAST_CACHE["latest"] = {
+        PODCAST_CACHE[level] = {
             "id": uuid.uuid4().hex[:8],
             "audio_bytes": audio_bytes,
             "filename": filename,
@@ -815,7 +852,7 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
     try:
         audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
-            user_id=None, force_refresh=True
+            user_id=None, force_refresh=True, level="intermediate"
         )
         quiz = await build_topik_quiz()
 
@@ -994,8 +1031,73 @@ async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("Kunlik podkast va testlar qayta yoqildi! 🔥")
 
 
+PODCAST_BEGINNER_ARGS = {"1b", "2a", "easy", "beginner"}
+PODCAST_INTERMEDIATE_ARGS = {"3a", "hard", "intermediate"}
+
+
+async def _deliver_podcast(
+    bot,
+    chat_id: int,
+    user_id: int,
+    level: str,
+    status_msg,
+) -> None:
+    try:
+        audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
+            user_id=user_id, force_refresh=False, level=level
+        )
+        await _send_podcast_to_chat(
+            bot,
+            chat_id,
+            audio_bytes,
+            filename,
+            caption_html,
+            title_uz,
+        )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except RetryAfter as exc:
+        logger.warning("Podcast delivery hit Telegram RetryAfter: %ss", exc.retry_after)
+        try:
+            await status_msg.edit_text(
+                f"Telegram cheklovi tufayli biroz kuting ({exc.retry_after} soniya) va qayta urining."
+            )
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.exception("Podcast delivery failed")
+        try:
+            await status_msg.edit_text(f"Xatolik yuz berdi: {exc}")
+        except Exception:
+            pass
+
+
 async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+    arg = context.args[0].strip().lower() if context.args else ""
+
+    if arg in PODCAST_BEGINNER_ARGS:
+        level = "beginner"
+    elif arg in PODCAST_INTERMEDIATE_ARGS:
+        level = "intermediate"
+    else:
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🟢 Beginner (1B–2A)", callback_data="podcast:beginner"),
+                    InlineKeyboardButton("🔵 Intermediate (2B–3A)", callback_data="podcast:intermediate"),
+                ]
+            ]
+        )
+        await update.message.reply_text(
+            "🎧 <b>Koreyscha Podkast darajasini tanlang:</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+        return
+
     wait = check_cooldown(
         user_id,
         store=PODCAST_USER_COOLDOWN,
@@ -1007,34 +1109,45 @@ async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    status = await update.message.reply_text("🎧 2 kishilik koreyscha podkast tayyorlanmoqda...")
+    status = await update.message.reply_text("⏳ Podkast tayyorlanmoqda...")
+    await _deliver_podcast(
+        context.bot,
+        update.effective_chat.id,
+        user_id,
+        level,
+        status,
+    )
+
+
+async def podcast_level_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    level = query.data.split(":", 1)[1]
+    wait = check_cooldown(
+        user_id,
+        store=PODCAST_USER_COOLDOWN,
+        cooldown=PODCAST_COOLDOWN_SECONDS,
+    )
+    if wait > 0:
+        await query.message.reply_text(
+            f"⏳ Yangi podkast olish uchun biroz kuting ({wait:.0f} soniya)..."
+        )
+        return
+
     try:
-        audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
-            user_id=user_id, force_refresh=False
-        )
-        await _send_podcast_to_chat(
-            context.bot,
-            update.effective_chat.id,
-            audio_bytes,
-            filename,
-            caption_html,
-            title_uz,
-        )
-        try:
-            await status.delete()
-        except Exception:
-            pass
-    except RetryAfter as exc:
-        logger.warning("Podcast command hit Telegram RetryAfter: %ss", exc.retry_after)
-        try:
-            await status.edit_text(
-                f"Telegram cheklovi tufayli biroz kuting ({exc.retry_after} soniya) va qayta urining."
-            )
-        except Exception:
-            pass
-    except Exception as exc:
-        logger.exception("Podcast command failed")
-        await status.edit_text(f"Xatolik yuz berdi: {exc}")
+        status = await query.edit_message_text("⏳ Podkast tayyorlanmoqda...")
+    except Exception:
+        status = await query.message.reply_text("⏳ Podkast tayyorlanmoqda...")
+
+    await _deliver_podcast(
+        context.bot,
+        query.message.chat_id,
+        user_id,
+        level,
+        status,
+    )
 
 
 async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1232,6 +1345,9 @@ def main() -> None:
     app.add_handler(CommandHandler("stop", stop_cmd))
     app.add_handler(CommandHandler("resume", resume_cmd))
     app.add_handler(CommandHandler("podcast", podcast_cmd))
+    app.add_handler(
+        CallbackQueryHandler(podcast_level_callback, pattern=r"^podcast:(beginner|intermediate)$")
+    )
     app.add_handler(CommandHandler("quiz", quiz_cmd))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(
