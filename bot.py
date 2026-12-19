@@ -27,6 +27,7 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -1151,45 +1152,120 @@ async def podcast_level_callback(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
+async def _clear_awaiting_tts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.get("awaiting_tts"):
+        context.user_data["awaiting_tts"] = False
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["awaiting_tts"] = False
+    await update.message.reply_text("❌ Bekor qilindi.")
+
+
+async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) -> None:
+    if not re.search(r"[가-힣]", text):
+        await message.reply_text(no_hangul_msg, parse_mode=ParseMode.HTML)
+        return
+
+    wait = check_cooldown(user_id)
+    if wait > 0:
+        await message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    spoken = text.strip()[:300]
+    audio_path = None
+    try:
+        audio_path = await synthesize_korean(spoken)
+        with open(audio_path, "rb") as audio_file:
+            await message.reply_voice(
+                voice=audio_file,
+                caption=f"🔊 {spoken}"[:1024],
+            )
+    except Exception as exc:
+        logger.exception("TTS command failed")
+        await message.reply_text(f"Talaffuz yaratishda xatolik: {exc}")
+    finally:
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
+
+
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").partition(" ")[2].strip()
     if not text:
+        context.user_data["awaiting_tts"] = True
         await update.message.reply_text(
-            "🔊 <b>Talaffuz (TTS) qo'llanmasi:</b>\n"
-            "Koreyscha so'z yoki gapni eshitish uchun quyidagicha yozing:\n"
-            "<code>/tts 오늘 날씨가 정말 좋네요</code>",
-            parse_mode=ParseMode.HTML,
+            "🎙 Koreyscha so'z, gap yoki rasm yuboring — men uni ovozga aylantirib beraman!\n\n"
+            "Bekor qilish uchun /cancel yuboring."
         )
         return
 
-    if not re.search(r"[가-힣]", text):
-        await update.message.reply_text(
-            "⚠️ Iltimos, koreyscha so'z yoki gap yuboring. Masalan:\n"
-            "<code>/tts 오늘 날씨가 정말 좋네요</code>",
-            parse_mode=ParseMode.HTML,
-        )
+    context.user_data["awaiting_tts"] = False
+    await _send_tts_voice(
+        update.message,
+        update.effective_user.id,
+        text,
+        "⚠️ Iltimos, koreyscha so'z yoki gap yuboring. Masalan:\n"
+        "<code>/tts 오늘 날씨가 정말 좋네요</code>",
+    )
+
+
+async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    caption = (update.message.caption or "").strip()
+    is_caption_tts = bool(re.match(r"^/tts(?:@\w+)?(?:\s|$)", caption, flags=re.I))
+    is_awaiting = bool(context.user_data.pop("awaiting_tts", False))
+    if not is_awaiting and not is_caption_tts:
         return
 
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
-        return
+        raise ApplicationHandlerStop
 
-    text = text[:300]
+    status_msg = await update.message.reply_text("🔍 Rasmdagi koreyscha matn o'qilmoqda...")
     audio_path = None
     try:
-        audio_path = await synthesize_korean(text)
+        async with MEDIA_SEMAPHORE:
+            tg_file = await update.message.photo[-1].get_file()
+            img_bytes = bytes(await tg_file.download_as_bytearray())
+            contents = [
+                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                "Extract only the visible Korean Hangul text from this image accurately. "
+                "Return ONLY the Korean text with no extra explanation, no romanization, and no translation.",
+            ]
+            response = await generate_with_fallback(
+                contents=contents,
+                system_instruction="You are a precise Korean OCR extractor. Return ONLY the Korean text.",
+                models=FAST_MODELS,
+                temperature=0.1,
+                max_output_tokens=400,
+            )
+
+        extracted_text = (response.text or "").strip()
+        if not re.search(r"[가-힣]", extracted_text):
+            await status_msg.edit_text("⚠️ Rasmda koreyscha matn topilmadi.")
+            raise ApplicationHandlerStop
+
+        spoken = extracted_text[:300]
+        audio_path = await synthesize_korean(spoken)
         with open(audio_path, "rb") as audio_file:
             await update.message.reply_voice(
                 voice=audio_file,
-                caption=f"🔊 {text}"[:1024],
+                caption=f"🔊 {spoken}"[:1024],
             )
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except ApplicationHandlerStop:
+        raise
     except Exception as exc:
-        logger.exception("TTS command failed")
-        await update.message.reply_text(f"Talaffuz yaratishda xatolik: {exc}")
+        logger.exception("Error processing TTS photo")
+        await status_msg.edit_text(f"Rasmni ovozga aylantirishda xatolik: {exc}")
     finally:
         if audio_path and os.path.exists(audio_path):
             os.remove(audio_path)
+
+    raise ApplicationHandlerStop
 
 
 async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1209,6 +1285,16 @@ async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message.photo and update.message.text and context.user_data.pop("awaiting_tts", False):
+        await _send_tts_voice(
+            update.message,
+            update.effective_user.id,
+            update.message.text.strip(),
+            "⚠️ Iltimos, koreyscha so'z yoki gap yuboring. Masalan:\n"
+            "<code>/tts 오늘 날씨가 정말 좋네요</code>",
+        )
+        return
+
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
@@ -1381,6 +1467,15 @@ def main() -> None:
         name="morning_korean_drop",
     )
 
+    app.add_handler(
+        MessageHandler(
+            filters.COMMAND & ~filters.Regex(r"^/tts(?:@\w+)?(?:\s|$)"),
+            _clear_awaiting_tts,
+        ),
+        group=-1,
+    )
+    app.add_handler(MessageHandler(filters.PHOTO, handle_tts_photo), group=-1)
+
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -1393,6 +1488,7 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("quiz", quiz_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
