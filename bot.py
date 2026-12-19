@@ -801,6 +801,11 @@ async def build_topik_quiz() -> TopikQuiz:
     prompt = (
         "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
         "testing Korean vocabulary, grammar nuance, or short-passage comprehension. "
+        "FORMAT RULES: NEVER use HTML tags (<u>, <b>, <i>, etc.) anywhere in the question — Telegram poll "
+        "questions render HTML as literal text. Whenever the question asks about the meaning or a synonym of a "
+        "specific word or phrase, wrap that target word/phrase in Korean corner brackets 「...」 "
+        "(e.g. 「불평하지」, 「힘을 합친」) and phrase the instruction as "
+        "`다음 「 」 안의 부분과 의미가 비슷한 것을 고르십시오.` (never `밑줄 친 부분`). "
         "Provide 4 DISTINCT, non-identical Korean options (each under 70 characters), the 0-based correct_index, "
         "and a crisp Uzbek explanation under 160 characters explaining why the answer is right."
     )
@@ -828,14 +833,26 @@ async def build_topik_quiz() -> TopikQuiz:
     raise RuntimeError(f"TOPIK savoli yaratilmadi: {last_err}")
 
 
+def _sanitize_poll_question(text: str) -> str:
+    """Telegram poll questions are plain text (no HTML parse_mode).
+
+    Convert any leftover <u>...</u> markers into 「...」, then strip every
+    remaining HTML tag so nothing renders as literal markup.
+    """
+    cleaned = text.replace("<u>", "「").replace("</u>", "」")
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    return cleaned.strip()
+
+
 async def send_quiz_to_chat(bot, chat_id: int, quiz: TopikQuiz) -> None:
     options = [opt.strip()[:100] for opt in quiz.options if opt.strip()][:4]
     if len(options) < 2:
         raise ValueError("TOPIK savoli variantlari yetarli emas.")
     correct_id = max(0, min(quiz.correct_index, len(options) - 1))
+    question = _sanitize_poll_question(f"📝 TOPIK Mashqi:\n{quiz.question}")[:300]
     await bot.send_poll(
         chat_id=chat_id,
-        question=f"📝 TOPIK Mashqi:\n{quiz.question}"[:300],
+        question=question,
         options=options,
         type="quiz",
         correct_option_id=correct_id,
