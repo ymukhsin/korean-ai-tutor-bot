@@ -983,6 +983,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /start — Botni faollashtirish va kunlik darslarga obuna bo'lish\n"
         "• /podcast — Hoziroq yangi 2 kishilik podkast tinglash\n"
         "• /quiz — Hoziroq TOPIK II test savolini yechish\n"
+        "• /tts &lt;matn&gt; — Koreyscha so'z yoki gap talaffuzini tinglash\n"
         "• /stop — Kunlik avtomatik xabarlarni to'xtatish\n"
         "• /resume — Kunlik avtomatik xabarlarni qayta yoqish\n"
         "• /help — Ushbu qo'llanmani ko'rish\n\n"
@@ -1150,6 +1151,47 @@ async def podcast_level_callback(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
+async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (update.message.text or "").partition(" ")[2].strip()
+    if not text:
+        await update.message.reply_text(
+            "🔊 <b>Talaffuz (TTS) qo'llanmasi:</b>\n"
+            "Koreyscha so'z yoki gapni eshitish uchun quyidagicha yozing:\n"
+            "<code>/tts 오늘 날씨가 정말 좋네요</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if not re.search(r"[가-힣]", text):
+        await update.message.reply_text(
+            "⚠️ Iltimos, koreyscha so'z yoki gap yuboring. Masalan:\n"
+            "<code>/tts 오늘 날씨가 정말 좋네요</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    text = text[:300]
+    audio_path = None
+    try:
+        audio_path = await synthesize_korean(text)
+        with open(audio_path, "rb") as audio_file:
+            await update.message.reply_voice(
+                voice=audio_file,
+                caption=f"🔊 {text}"[:1024],
+            )
+    except Exception as exc:
+        logger.exception("TTS command failed")
+        await update.message.reply_text(f"Talaffuz yaratishda xatolik: {exc}")
+    finally:
+        if audio_path and os.path.exists(audio_path):
+            os.remove(audio_path)
+
+
 async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
@@ -1295,6 +1337,7 @@ async def post_init(application: Application) -> None:
         BotCommand("start", "Botni ishga tushirish va obuna bo'lish"),
         BotCommand("podcast", "2 kishilik koreyscha podkast olish"),
         BotCommand("quiz", "TOPIK II test savolini ishlash"),
+        BotCommand("tts", "Koreyscha matn talaffuzini tinglash"),
         BotCommand("help", "To'liq qo'llanma va imkoniyatlar"),
         BotCommand("stop", "Kunlik podkast va testlarni to'xtatish"),
         BotCommand("resume", "Kunlik xabarlarni qayta yoqish"),
@@ -1349,6 +1392,7 @@ def main() -> None:
         CallbackQueryHandler(podcast_level_callback, pattern=r"^podcast:(beginner|intermediate)$")
     )
     app.add_handler(CommandHandler("quiz", quiz_cmd))
+    app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
