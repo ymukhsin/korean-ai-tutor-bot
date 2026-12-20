@@ -1362,6 +1362,7 @@ def _render_drill_question(session: dict) -> tuple[str, InlineKeyboardMarkup]:
                 InlineKeyboardButton("C", callback_data=f"drill:ans:{idx}:2"),
                 InlineKeyboardButton("D", callback_data=f"drill:ans:{idx}:3"),
             ],
+            [InlineKeyboardButton("⏹ Mashqni tugatish", callback_data="drill:finish")],
         ]
     )
     return text, keyboard
@@ -1491,6 +1492,24 @@ async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _safe_edit_drill(query, "❌ Mashq bekor qilindi.")
         return
 
+    if data == "drill:finish":
+        for key in ("active_drill", "drill_words", "drill_distractors", "last_missed"):
+            context.user_data.pop(key, None)
+        await query.answer("✅ Mashq tugatildi!")
+        suffix = "\n\n✅ <i>Mashq tugatildi. Yangi test uchun /drill yuboring.</i>"
+        current_text = (
+            query.message.text_html
+            if query.message and query.message.text_html
+            else html.escape((query.message.text or "") if query.message else "")
+        )
+        if "Mashq tugatildi. Yangi test uchun /drill yuboring." not in current_text:
+            max_base = 4096 - len(suffix)
+            if len(current_text) > max_base:
+                current_text = current_text[:max_base]
+            current_text = f"{current_text}{suffix}"
+        await _safe_edit_drill(query, current_text, reply_markup=None)
+        return
+
     if data in ("drill:start", "drill:retry_missed"):
         all_words = context.user_data.get("drill_words")
         if not all_words:
@@ -1573,6 +1592,7 @@ async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             ]
         )
     buttons.append([InlineKeyboardButton("🔄 Yana mashq qilish", callback_data="drill:start")])
+    buttons.append([InlineKeyboardButton("✅ Mashqni tugatish", callback_data="drill:finish")])
     await _safe_edit_drill(
         query,
         "\n".join(summary_lines),
