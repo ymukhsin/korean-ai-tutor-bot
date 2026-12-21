@@ -925,12 +925,16 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     bot_username = context.bot.username or "HaruSoriBot"
     share_text = (
-        "🇰🇷 HaruSori — Koreys tilini o'zbek tilida o'rganish uchun bepul AI murabbiy!\n"
-        "Skrinshot tahlili, talaffuz audiosi, kunlik 2 kishilik podkast va TOPIK II testlari:"
+        "HaruSori — koreys tilini o'rganish uchun bepul AI murabbiy!\n\n"
+        "- 📸 Skrinshot, matn yoki rasm → tahlil va talaffuz audiosi\n"
+        "- 🎧 Kunlik 2 kishilik podkast (Beginner / Intermediate)\n"
+        "- 📚 Daftar, rasm yoki PDF dagi so'zlardan shaxsiy test (/drill)\n"
+        "- 🎙 Talaffuz tekshiruvi va TOPIK II mashqlari\n\n"
+        "Hech qanday to'lovsiz, 24/7 ishlaydi — hoziroq sinab ko'ring!"
     )
     share_url = (
-        f"https://t.me/share/url?url={quote(f'https://t.me/{bot_username}')}"
-        f"&text={quote(share_text)}"
+        f"https://t.me/share/url?url={quote(f'https://t.me/{bot_username}', safe='')}"
+        f"&text={quote(share_text, safe='')}"
     )
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("📲 Do'stlarga ulashish", url=share_url)]]
