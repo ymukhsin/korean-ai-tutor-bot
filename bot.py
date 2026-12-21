@@ -4,6 +4,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 import gc
 import html
 import io
+import json
 import logging
 import os
 import random
@@ -24,7 +25,7 @@ from google.genai import types
 from pydantic import BaseModel
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -168,6 +169,22 @@ user_last_request: dict[int, float] = {}
 MEDIA_SEMAPHORE = asyncio.Semaphore(4)
 AUDIO_SEMAPHORE = asyncio.Semaphore(3)  # Cap concurrent edge-tts streams
 MAX_VOICE_BYTES = 3 * 1024 * 1024  # 3 MB (~10 mins of OGG audio)
+MAX_DRILL_WORDS = 60
+DRILL_ROUND_SIZE = 20
+MAX_DRILL_PDF_BYTES = 8 * 1024 * 1024  # 8 MB
+MAX_DRILL_PDF_PAGES = 5
+MAX_DRILL_PDF_CHARS = 6000
+FALLBACK_UZ_DISTRACTORS = ["vaqt", "kitob", "uy", "yo'l", "suv", "ovqat", "do'st", "maktab"]
+
+DRILL_EXTRACT_PROMPT = (
+    "Extract up to 60 unique Korean vocabulary words or short phrases from the provided input "
+    "(skip duplicates, page numbers, and headers).\n"
+    "For each item, keep the user's Uzbek translation if already provided; otherwise write the "
+    "most natural, concise Uzbek translation.\n"
+    "Also include 3 to 6 realistic extra Uzbek distractors in `extra_distractors`.\n"
+    "Return ONLY this exact JSON object with no markdown fences and no extra commentary:\n"
+    '{"words": [{"ko": "...", "uz": "..."}], "extra_distractors": ["...", "...", "..."]}'
+)
 
 EmotionType = Literal["excited", "surprised", "curious", "empathetic", "casual"]
 
@@ -355,13 +372,14 @@ async def generate_with_fallback(
     models: list[str] = FAST_MODELS,
     response_schema=None,
     temperature: float = 0.35,
-    max_output_tokens: int = 900,
+    max_output_tokens: int | None = 900,
 ):
     config_kwargs = {
         "system_instruction": system_instruction,
         "temperature": temperature,
-        "max_output_tokens": max_output_tokens,
     }
+    if max_output_tokens is not None:
+        config_kwargs["max_output_tokens"] = max_output_tokens
     if response_schema is not None:
         config_kwargs["response_mime_type"] = "application/json"
         config_kwargs["response_schema"] = response_schema
@@ -1170,14 +1188,396 @@ async def podcast_level_callback(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
-async def _clear_awaiting_tts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if context.user_data.get("awaiting_tts"):
+async def _clear_awaiting_states(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cmd = (update.message.text or "").split()[0].split("@")[0].lower() if update.message else ""
+    if cmd != "/tts" and context.user_data.get("awaiting_tts"):
         context.user_data["awaiting_tts"] = False
+    if cmd != "/drill" and context.user_data.get("awaiting_drill"):
+        context.user_data["awaiting_drill"] = False
 
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["awaiting_tts"] = False
+    context.user_data["awaiting_drill"] = False
     await update.message.reply_text("❌ Bekor qilindi.")
+
+
+def _parse_drill_json(raw_text: str) -> tuple[list[dict[str, str]], list[str]]:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid JSON root object")
+
+    words: list[dict[str, str]] = []
+    seen_ko: set[str] = set()
+    raw_words = data.get("words")
+    if isinstance(raw_words, list):
+        for entry in raw_words:
+            if not isinstance(entry, dict):
+                continue
+            ko = str(entry.get("ko") or "").strip()
+            uz = str(entry.get("uz") or "").strip()
+            if not ko or not uz or not re.search(r"[가-힣]", ko):
+                continue
+            key = ko.lower()
+            if key in seen_ko:
+                continue
+            seen_ko.add(key)
+            words.append({"ko": ko, "uz": uz})
+            if len(words) >= MAX_DRILL_WORDS:
+                break
+
+    distractors: list[str] = []
+    seen_dist: set[str] = set()
+    raw_dist = data.get("extra_distractors")
+    if isinstance(raw_dist, list):
+        for item in raw_dist:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            key = text.lower()
+            if key in seen_dist:
+                continue
+            seen_dist.add(key)
+            distractors.append(text)
+
+    return words, distractors
+
+
+def _build_drill_questions(
+    source_words: list[dict[str, str]],
+    all_words: list[dict[str, str]],
+    extra_distractors: list[str],
+) -> list[dict]:
+    pool = list(source_words)
+    random.shuffle(pool)
+    selected = pool[: min(len(pool), DRILL_ROUND_SIZE)]
+
+    questions: list[dict] = []
+    for item in selected:
+        ko = item["ko"]
+        correct_uz = item["uz"]
+        used_uz = {correct_uz.strip().lower()}
+        wrong_options: list[str] = []
+
+        other_words = [w["uz"].strip() for w in all_words if w["uz"].strip()]
+        random.shuffle(other_words)
+        for cand in other_words:
+            if cand.lower() not in used_uz:
+                used_uz.add(cand.lower())
+                wrong_options.append(cand)
+                if len(wrong_options) >= 3:
+                    break
+
+        if len(wrong_options) < 3:
+            dist_pool = [d.strip() for d in extra_distractors if d.strip()]
+            random.shuffle(dist_pool)
+            for cand in dist_pool:
+                if cand.lower() not in used_uz:
+                    used_uz.add(cand.lower())
+                    wrong_options.append(cand)
+                    if len(wrong_options) >= 3:
+                        break
+
+        if len(wrong_options) < 3:
+            fb_pool = list(FALLBACK_UZ_DISTRACTORS)
+            random.shuffle(fb_pool)
+            for cand in fb_pool:
+                if cand.lower() not in used_uz:
+                    used_uz.add(cand.lower())
+                    wrong_options.append(cand)
+                    if len(wrong_options) >= 3:
+                        break
+
+        placeholder_idx = 1
+        while len(wrong_options) < 3:
+            cand = f"variant {placeholder_idx}"
+            placeholder_idx += 1
+            if cand.lower() not in used_uz:
+                used_uz.add(cand.lower())
+                wrong_options.append(cand)
+
+        options = wrong_options[:3] + [correct_uz]
+        random.shuffle(options)
+        questions.append(
+            {
+                "ko": ko,
+                "correct_uz": correct_uz,
+                "options": options,
+                "correct_idx": options.index(correct_uz),
+            }
+        )
+
+    return questions
+
+
+def _format_drill_preview(words: list[dict[str, str]]) -> tuple[str, InlineKeyboardMarkup]:
+    total_found = len(words)
+    lines = [f"📋 <b>Topilgan so'zlar ({total_found} ta):</b>"]
+    for idx, w in enumerate(words[:DRILL_ROUND_SIZE], start=1):
+        lines.append(f"{idx}. {html.escape(w['ko'])} — {html.escape(w['uz'])}")
+    if total_found > DRILL_ROUND_SIZE:
+        lines.append(
+            f"\n<i>...va yana {total_found - DRILL_ROUND_SIZE} ta so'z. "
+            f"Har bir raundda tasodifiy {DRILL_ROUND_SIZE} tasi beriladi.</i>"
+        )
+    text = "\n".join(lines)[:3900]
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✅ Testni boshlash ({min(total_found, DRILL_ROUND_SIZE)} ta savol)",
+                    callback_data="drill:start",
+                )
+            ],
+            [InlineKeyboardButton("❌ Bekor qilish", callback_data="drill:cancel")],
+        ]
+    )
+    return text, keyboard
+
+
+def _render_drill_question(session: dict) -> tuple[str, InlineKeyboardMarkup]:
+    idx = session["index"]
+    questions = session["questions"]
+    total = len(questions)
+    q = questions[idx]
+    opts = q["options"]
+    text = (
+        f"📝 <b>Savol {idx + 1}/{total}</b>\n\n"
+        f"<b>「{html.escape(q['ko'])}」</b> so'zining tarjimasi qaysi?\n\n"
+        f"<b>A)</b> {html.escape(opts[0])}\n"
+        f"<b>B)</b> {html.escape(opts[1])}\n"
+        f"<b>C)</b> {html.escape(opts[2])}\n"
+        f"<b>D)</b> {html.escape(opts[3])}"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("A", callback_data=f"drill:ans:{idx}:0"),
+                InlineKeyboardButton("B", callback_data=f"drill:ans:{idx}:1"),
+            ],
+            [
+                InlineKeyboardButton("C", callback_data=f"drill:ans:{idx}:2"),
+                InlineKeyboardButton("D", callback_data=f"drill:ans:{idx}:3"),
+            ],
+        ]
+    )
+    return text, keyboard
+
+
+async def _safe_edit_drill(query, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            raise
+
+
+async def _process_drill_input(
+    status_msg,
+    context: ContextTypes.DEFAULT_TYPE,
+    contents,
+) -> None:
+    try:
+        async with MEDIA_SEMAPHORE:
+            response = await generate_with_fallback(
+                contents=contents,
+                system_instruction="You extract Korean vocabulary and Uzbek translations into strict JSON only.",
+                models=FAST_MODELS,
+                temperature=0.2,
+                max_output_tokens=None,
+            )
+
+        words, distractors = _parse_drill_json(response.text or "")
+        if not words:
+            await status_msg.edit_text(
+                "⚠️ Koreyscha so'zlar topilmadi. Iltimos, aniqroq ro'yxat, rasm yoki PDF yuboring."
+            )
+            return
+
+        context.user_data["drill_words"] = words
+        context.user_data["drill_distractors"] = distractors
+        preview_text, keyboard = _format_drill_preview(words)
+        await status_msg.edit_text(
+            preview_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+    except Exception as exc:
+        logger.exception("Error processing drill input")
+        await status_msg.edit_text(f"⚠️ So'zlarni ajratishda xatolik yuz berdi: {exc}")
+
+
+async def drill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["awaiting_drill"] = True
+    context.user_data["awaiting_tts"] = False
+    await update.message.reply_text(
+        "📚 Koreyscha so'zlar ro'yxatini matn, rasm (foto) yoki PDF ko'rinishida yuboring — "
+        "tarjimalarini topib, test tuzib beraman! (60 tagacha so'z qabul qilinadi, har bir raundda 20 tagacha savol.)\n\n"
+        "Bekor qilish uchun /cancel yuboring."
+    )
+
+
+def _extract_pdf_text_sync(pdf_bytes: bytes) -> str:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    chunks: list[str] = []
+    for page in reader.pages[:MAX_DRILL_PDF_PAGES]:
+        chunks.append(page.extract_text() or "")
+    return "\n".join(chunks)[:MAX_DRILL_PDF_CHARS]
+
+
+async def handle_drill_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.user_data.pop("awaiting_drill", False):
+        return
+
+    wait = check_cooldown(update.effective_user.id)
+    if wait > 0:
+        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    doc = update.message.document
+    if not doc:
+        return
+    if doc.file_size and doc.file_size > MAX_DRILL_PDF_BYTES:
+        await update.message.reply_text(
+            "⚠️ PDF fayl juda katta (maksimal 8 MB). Iltimos, kichikroq fayl yoki skrinshot yuboring."
+        )
+        return
+
+    status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
+    try:
+        tg_file = await doc.get_file()
+        pdf_bytes = bytes(await tg_file.download_as_bytearray())
+        if len(pdf_bytes) > MAX_DRILL_PDF_BYTES:
+            await status_msg.edit_text(
+                "⚠️ PDF fayl juda katta (maksimal 8 MB). Iltimos, kichikroq fayl yoki skrinshot yuboring."
+            )
+            return
+
+        extracted_text = await asyncio.to_thread(_extract_pdf_text_sync, pdf_bytes)
+        if len(re.findall(r"[가-힣]", extracted_text)) < 10:
+            await status_msg.edit_text(
+                "⚠️ Bu PDF skanerlangan/rasm ko'rinishida bo'lishi mumkin. "
+                "Iltimos, sahifaning skrinshotini yoki rasmini (foto) yuboring."
+            )
+            return
+
+        await _process_drill_input(
+            status_msg,
+            context,
+            [DRILL_EXTRACT_PROMPT, extracted_text],
+        )
+    except Exception as exc:
+        logger.exception("Error processing drill PDF")
+        await status_msg.edit_text(f"⚠️ PDF o'qishda xatolik yuz berdi: {exc}")
+
+
+async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    data = query.data or ""
+
+    if data == "drill:cancel":
+        for key in ("active_drill", "drill_words", "drill_distractors", "last_missed"):
+            context.user_data.pop(key, None)
+        await query.answer()
+        await _safe_edit_drill(query, "❌ Mashq bekor qilindi.")
+        return
+
+    if data in ("drill:start", "drill:retry_missed"):
+        all_words = context.user_data.get("drill_words")
+        if not all_words:
+            await query.answer("⚠️ Sessiya tugadi. Qaytadan /drill yuboring.", show_alert=False)
+            return
+
+        if data == "drill:retry_missed":
+            source_words = context.user_data.get("last_missed") or []
+            if not source_words:
+                await query.answer("⚠️ Sessiya tugadi. Qaytadan /drill yuboring.", show_alert=False)
+                return
+        else:
+            source_words = all_words
+
+        extra_distractors = context.user_data.get("drill_distractors") or []
+        questions = _build_drill_questions(source_words, all_words, extra_distractors)
+        session = {"questions": questions, "index": 0, "score": 0, "missed": []}
+        context.user_data["active_drill"] = session
+        await query.answer()
+        q_text, keyboard = _render_drill_question(session)
+        await _safe_edit_drill(query, q_text, reply_markup=keyboard)
+        return
+
+    match = re.match(r"^drill:ans:(\d+):(\d+)$", data)
+    if not match:
+        await query.answer()
+        return
+
+    session = context.user_data.get("active_drill")
+    if not session:
+        await query.answer("⚠️ Sessiya tugadi. Qaytadan /drill yuboring.", show_alert=False)
+        return
+
+    q_idx = int(match.group(1))
+    opt_idx = int(match.group(2))
+    if q_idx != session["index"]:
+        await query.answer()
+        return
+
+    q = session["questions"][q_idx]
+    if opt_idx == q["correct_idx"]:
+        session["score"] += 1
+        toast = "✅ To'g'ri!"
+    else:
+        session["missed"].append({"ko": q["ko"], "uz": q["correct_uz"]})
+        toast = f"❌ Xato! To'g'ri: {q['correct_uz']}"
+
+    await query.answer(toast[:190], show_alert=False)
+    session["index"] += 1
+
+    if session["index"] < len(session["questions"]):
+        q_text, keyboard = _render_drill_question(session)
+        await _safe_edit_drill(query, q_text, reply_markup=keyboard)
+        return
+
+    missed = session["missed"]
+    score = session["score"]
+    total = len(session["questions"])
+    pct = round((score / total) * 100) if total else 0
+    context.user_data["last_missed"] = missed
+
+    summary_lines = [f"🎉 <b>Natija: {score}/{total} ({pct}%)</b>"]
+    if missed:
+        summary_lines.append(f"\n❌ <b>Xato qilingan so'zlar ({len(missed)} ta):</b>")
+        for item in missed:
+            line = f"• {html.escape(item['ko'])} — {html.escape(item['uz'])}"
+            if len("\n".join(summary_lines)) + len(line) + 1 > 3900:
+                summary_lines.append("<i>...va boshqa so'zlar</i>")
+                break
+            summary_lines.append(line)
+
+    buttons = []
+    if missed:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"🔁 Xatolarni qayta ishlash ({len(missed)} ta)",
+                    callback_data="drill:retry_missed",
+                )
+            ]
+        )
+    buttons.append([InlineKeyboardButton("🔄 Yana mashq qilish", callback_data="drill:start")])
+    await _safe_edit_drill(
+        query,
+        "\n".join(summary_lines),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
 
 
 async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) -> None:
@@ -1211,6 +1611,7 @@ async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").partition(" ")[2].strip()
     if not text:
         context.user_data["awaiting_tts"] = True
+        context.user_data["awaiting_drill"] = False
         await update.message.reply_text(
             "🎙 Koreyscha so'z, gap yoki rasm yuboring — men uni ovozga aylantirib beraman!\n\n"
             "Bekor qilish uchun /cancel yuboring."
@@ -1218,6 +1619,7 @@ async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     context.user_data["awaiting_tts"] = False
+    context.user_data["awaiting_drill"] = False
     await _send_tts_voice(
         update.message,
         update.effective_user.id,
@@ -1228,6 +1630,26 @@ async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data.pop("awaiting_drill", False):
+        wait = check_cooldown(update.effective_user.id)
+        if wait > 0:
+            await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+            raise ApplicationHandlerStop
+
+        status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
+        try:
+            tg_file = await update.message.photo[-1].get_file()
+            img_bytes = bytes(await tg_file.download_as_bytearray())
+            await _process_drill_input(
+                status_msg,
+                context,
+                [types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), DRILL_EXTRACT_PROMPT],
+            )
+        except Exception as exc:
+            logger.exception("Error downloading drill photo")
+            await status_msg.edit_text(f"⚠️ Rasmni o'qishda xatolik yuz berdi: {exc}")
+        raise ApplicationHandlerStop
+
     caption = (update.message.caption or "").strip()
     is_caption_tts = bool(re.match(r"^/tts(?:@\w+)?(?:\s|$)", caption, flags=re.I))
     is_awaiting = bool(context.user_data.pop("awaiting_tts", False))
@@ -1303,6 +1725,19 @@ async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message.photo and update.message.text and context.user_data.pop("awaiting_drill", False):
+        wait = check_cooldown(update.effective_user.id)
+        if wait > 0:
+            await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+            return
+        status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
+        await _process_drill_input(
+            status_msg,
+            context,
+            [DRILL_EXTRACT_PROMPT, update.message.text.strip()],
+        )
+        return
+
     if not update.message.photo and update.message.text and context.user_data.pop("awaiting_tts", False):
         await _send_tts_voice(
             update.message,
@@ -1486,10 +1921,7 @@ def main() -> None:
     )
 
     app.add_handler(
-        MessageHandler(
-            filters.COMMAND & ~filters.Regex(r"^/tts(?:@\w+)?(?:\s|$)"),
-            _clear_awaiting_tts,
-        ),
+        MessageHandler(filters.COMMAND, _clear_awaiting_states),
         group=-1,
     )
     app.add_handler(MessageHandler(filters.PHOTO, handle_tts_photo), group=-1)
@@ -1506,7 +1938,10 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("quiz", quiz_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
+    app.add_handler(CommandHandler("drill", drill_cmd))
+    app.add_handler(CallbackQueryHandler(drill_callback, pattern=r"^drill:"))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(MessageHandler(filters.Document.PDF, handle_drill_pdf))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
