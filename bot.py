@@ -23,7 +23,13 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
@@ -36,7 +42,15 @@ from telegram.ext import (
     filters,
 )
 
-from db import get_active_subscribers, init_db, set_subscription, upsert_subscriber
+from db import (
+    get_active_subscribers,
+    get_active_subscribers_with_level,
+    get_subscriber_settings,
+    init_db,
+    set_podcast_level,
+    set_subscription,
+    upsert_subscriber,
+)
 
 
 load_dotenv()
@@ -163,6 +177,44 @@ PODCAST_LEVEL_BADGE = {
 
 COOLDOWN_SECONDS = 2.5
 KST = timezone(timedelta(hours=9))
+
+# --- Layer 2: persistent bottom menu (ReplyKeyboardMarkup) -----------------
+BTN_PODCAST = "🎧 Podcast"
+BTN_QUIZ = "📝 Quiz"
+BTN_TTS = "🔊 Pronunciation"
+BTN_DRILL = "📚 Drill"
+BTN_SETTINGS = "⚙️ Settings"
+MENU_BUTTONS = {BTN_PODCAST, BTN_QUIZ, BTN_TTS, BTN_DRILL, BTN_SETTINGS}
+MAIN_MENU_KB = ReplyKeyboardMarkup(
+    [
+        [BTN_PODCAST, BTN_QUIZ],
+        [BTN_TTS, BTN_DRILL],
+        [BTN_SETTINGS],
+    ],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+# Inline "❌ Bekor qilish" keyboard attached to waiting prompts.
+CANCEL_INLINE_KB = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("❌ Bekor qilish", callback_data="action:cancel")]]
+)
+
+SETTINGS_TEXT = (
+    "⚙️ <b>Sozlamalar</b>\n\n"
+    "Kunlik darslarni yoqing/o'chiring va podkast darajasini tanlang."
+)
+
+# Separate bounded cooldown store for inline actions so tapping a slow button
+# right after /tts is not blocked by `user_last_request`.
+ACTION_COOLDOWN: dict[tuple[int, str], float] = {}
+ACTION_COOLDOWN_MAX_ENTRIES = 500
+
+# Bounded RAM cache for 0.8x re-renders: token -> (created_at, korean_text)
+SLOW_TTS_CACHE: dict[str, tuple[float, str]] = {}
+SLOW_TTS_TTL_SECONDS = 3600.0
+SLOW_TTS_MAX_ENTRIES = 300
+SLOW_TTS_MAX_CHARS = 300
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
@@ -302,6 +354,74 @@ def check_cooldown(
     return 0.0
 
 
+def check_action_cooldown(user_id: int, action: str, cooldown: float) -> float:
+    """Bounded per-(user, action) cooldown for inline button handlers."""
+    now = time.monotonic()
+    if len(ACTION_COOLDOWN) > ACTION_COOLDOWN_MAX_ENTRIES:
+        expired = [key for key, ts in ACTION_COOLDOWN.items() if now - ts > 120.0]
+        for key in expired:
+            ACTION_COOLDOWN.pop(key, None)
+        while len(ACTION_COOLDOWN) > ACTION_COOLDOWN_MAX_ENTRIES:
+            ACTION_COOLDOWN.pop(next(iter(ACTION_COOLDOWN)), None)
+
+    key = (user_id, action)
+    last = ACTION_COOLDOWN.get(key, 0.0)
+    remaining = cooldown - (now - last)
+    if remaining > 0:
+        return remaining
+    ACTION_COOLDOWN[key] = now
+    return 0.0
+
+
+def _prune_slow_tts_cache(now: float) -> None:
+    expired = [tok for tok, (created_at, _) in SLOW_TTS_CACHE.items() if now - created_at > SLOW_TTS_TTL_SECONDS]
+    for tok in expired:
+        SLOW_TTS_CACHE.pop(tok, None)
+
+
+def register_slow_tts(tts_text: str) -> str | None:
+    """Store Korean TTS text under a short token for the 0.8x inline button."""
+    text = (tts_text or "").strip()[:SLOW_TTS_MAX_CHARS]
+    if not text or not re.search(r"[가-힣]", text):
+        return None
+    now = time.monotonic()
+    _prune_slow_tts_cache(now)
+    while len(SLOW_TTS_CACHE) >= SLOW_TTS_MAX_ENTRIES:
+        SLOW_TTS_CACHE.pop(next(iter(SLOW_TTS_CACHE)), None)
+    token = uuid.uuid4().hex[:8]
+    SLOW_TTS_CACHE[token] = (now, text)
+    return token
+
+
+def get_slow_tts(token: str) -> str | None:
+    entry = SLOW_TTS_CACHE.get(token)
+    if entry is None:
+        return None
+    created_at, text = entry
+    if time.monotonic() - created_at > SLOW_TTS_TTL_SECONDS:
+        SLOW_TTS_CACHE.pop(token, None)
+        return None
+    return text
+
+
+def slow_tts_keyboard(tts_text: str) -> InlineKeyboardMarkup | None:
+    """Inline '🐢 0.8x sekinroq' keyboard for an audio reply (None if not Korean)."""
+    token = register_slow_tts(tts_text)
+    if not token:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🐢 0.8x sekinroq", callback_data=f"slowtts:{token}")]]
+    )
+
+
+async def _safe_answer(query, text: str = "", show_alert: bool = False) -> None:
+    """answer() the callback query first so buttons never spin, swallowing BadRequest."""
+    try:
+        await query.answer(text, show_alert=show_alert)
+    except BadRequest:
+        pass
+
+
 SILENT_MP3_GAP = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 13
 CONNECTOR_PROSODY_RE = re.compile(
     r"(는데|지만|거든요|잖아요|더라고요|사실|요즘|그래서)\s+(?=[가-힣A-Za-z0-9\"'“‘(])"
@@ -429,10 +549,12 @@ async def synthesize_korean(text: str, voice: str = VOICE_MALE_PRIMARY) -> str:
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
     try:
-        async with AUDIO_SEMAPHORE:
-            spoken_text = format_korean_prosody(clean_for_tts(text))[:600]
-            communicate = edge_tts.Communicate(spoken_text, voice, rate="-4%")
-            await communicate.save(tmp.name)
+        spoken_text = format_korean_prosody(clean_for_tts(text))[:600]
+        audio = await _synthesize_edge_mp3(spoken_text, voice, rate="-4%", pitch="+0Hz", timeout=30.0)
+        if not audio:
+            raise RuntimeError("edge-tts returned empty audio")
+        with open(tmp.name, "wb") as audio_file:
+            audio_file.write(audio)
         return tmp.name
     except Exception:
         if os.path.exists(tmp.name):
@@ -444,13 +566,45 @@ async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) 
     audio_path = None
     try:
         audio_path = await synthesize_korean(tts_text)
+        slow_kb = slow_tts_keyboard(tts_text)
         with open(audio_path, "rb") as audio_file:
-            await bot.send_voice(chat_id=chat_id, voice=audio_file, caption=caption)
+            await bot.send_voice(
+                chat_id=chat_id,
+                voice=audio_file,
+                caption=caption,
+                reply_markup=slow_kb,
+            )
     except Exception as exc:
         logger.warning("Background TTS voice delivery failed: %s", exc)
     finally:
         if audio_path and os.path.exists(audio_path):
             os.remove(audio_path)
+
+
+async def _synthesize_edge_mp3(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str = "+0Hz",
+    timeout: float = 30.0,
+) -> bytes:
+    """Single layer for AUDIO_SEMAPHORE + a 30s wait_for around edge-tts.
+
+    Every caller (podcast turns, /tts, 0.8x slow button, drill listen button)
+    goes through here so the semaphore is acquired exactly once and a stalled
+    stream can never hold it forever.
+    """
+    async with AUDIO_SEMAPHORE:
+        buf = io.BytesIO()
+
+        async def _consume() -> None:
+            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    buf.write(chunk["data"])
+
+        await asyncio.wait_for(_consume(), timeout=timeout)
+        return buf.getvalue()
 
 
 async def _render_edge_audio(
@@ -459,22 +613,16 @@ async def _render_edge_audio(
     rate: str,
     pitch: str = "+0Hz",
 ) -> bytes:
-    async with AUDIO_SEMAPHORE:
-        for attempt in range(2):
-            try:
-                buf = io.BytesIO()
-                communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-                async for chunk in communicate.stream():
-                    if chunk["type"] == "audio":
-                        buf.write(chunk["data"])
-                data = buf.getvalue()
-                if data:
-                    return data
-                logger.warning("Edge voice %s returned empty audio (attempt %d).", voice, attempt + 1)
-            except Exception as exc:
-                logger.warning(
-                    "Edge voice %s failed (attempt %d/2): %s", voice, attempt + 1, exc
-                )
+    for attempt in range(2):
+        try:
+            data = await _synthesize_edge_mp3(text, voice, rate, pitch, timeout=30.0)
+            if data:
+                return data
+            logger.warning("Edge voice %s returned empty audio (attempt %d).", voice, attempt + 1)
+        except Exception as exc:
+            logger.warning(
+                "Edge voice %s failed (attempt %d/2): %s", voice, attempt + 1, exc
+            )
     return b""
 
 
@@ -876,40 +1024,56 @@ async def send_quiz_to_chat(bot, chat_id: int, quiz: TopikQuiz) -> None:
         correct_option_id=correct_id,
         explanation=quiz.explanation_uz.strip()[:200],
         is_anonymous=True,
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 Keyingi savol", callback_data="quiz:next")]]
+        ),
     )
 
 
 async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    subscribers = await asyncio.to_thread(get_active_subscribers)
-    if not subscribers:
+    try:
+        rows = await asyncio.to_thread(get_active_subscribers_with_level)
+    except Exception as exc:
+        logger.warning("Failed to load subscribers for daily broadcast: %s", exc)
+        return
+    if not rows:
         logger.info("No active subscribers for daily broadcast.")
         return
 
-    logger.info("Starting daily broadcast to %d subscribers...", len(subscribers))
-    try:
-        audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
-            user_id=None, force_refresh=True, level="intermediate"
-        )
-        quiz = await build_topik_quiz()
+    by_level: dict[str, list[int]] = {"beginner": [], "intermediate": []}
+    for chat_id, level in rows:
+        by_level["beginner" if level == "beginner" else "intermediate"].append(chat_id)
 
-        for chat_id in subscribers:
-            try:
-                await _send_podcast_to_chat(
-                    context.bot,
-                    chat_id,
-                    audio_bytes,
-                    filename,
-                    caption_html,
-                    title_uz,
-                )
-                await _with_retry_after(
-                    lambda cid=chat_id: send_quiz_to_chat(context.bot, cid, quiz)
-                )
-                await asyncio.sleep(0.1)
-            except Exception as user_exc:
-                logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
-    except Exception:
-        logger.exception("Daily broadcast generation failed")
+    total = len(rows)
+    logger.info("Starting daily broadcast to %d subscribers...", total)
+    for level in ("beginner", "intermediate"):
+        chat_ids = by_level[level]
+        if not chat_ids:
+            logger.info("No %s subscribers; skipping that level.", level)
+            continue
+        try:
+            audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
+                user_id=None, force_refresh=True, level=level
+            )
+            quiz = await build_topik_quiz()
+            for chat_id in chat_ids:
+                try:
+                    await _send_podcast_to_chat(
+                        context.bot,
+                        chat_id,
+                        audio_bytes,
+                        filename,
+                        caption_html,
+                        title_uz,
+                    )
+                    await _with_retry_after(
+                        lambda cid=chat_id: send_quiz_to_chat(context.bot, cid, quiz)
+                    )
+                    await asyncio.sleep(0.1)
+                except Exception as user_exc:
+                    logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
+        except Exception:
+            logger.exception("Daily broadcast generation failed for level %s", level)
 
 
 async def _safe_upsert_subscriber(chat_id: int, first_name: str | None) -> None:
@@ -936,26 +1100,304 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"https://t.me/share/url?url={quote(f'https://t.me/{bot_username}', safe='')}"
         f"&text={quote(share_text, safe='')}"
     )
-    keyboard = InlineKeyboardMarkup(
+    share_inline_keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("📲 Do'stlarga ulashish", url=share_url)]]
     )
 
     msg = (
         f"Assalomu alaykum, <b>{html.escape(user.first_name or 'do‘stim')}</b>! 👋\n\n"
-        "<b>HaruSori</b> — sizning shaxsiy koreys tili AI murabbiyingiz.\n\n"
+        "<b>HaruSori</b> — koreys tilini o'rganish uchun sizning shaxsiy AI murabbiyingiz.\n\n"
         "🚀 <b>Hoziroq sinab ko'ring:</b>\n"
-        "• <b>Koreyscha matn yoki skrinshot yuboring</b> — o'zbekcha tarjima, grammatika tahlili va talaffuz audiosini olasiz.\n"
-        "• <b>Koreyscha ovozli xabar (voice) yuboring</b> — nutqingizni tekshirib, tabiiy koreyscha variant va shadowing audiosini yuboraman.\n"
-        "• <b>Har kuni 08:30 da (KST)</b> — 2 kishilik koreyscha podkast va TOPIK II testini avtomatik yuboraman.\n\n"
-        "📌 <b>Tezkor buyruqlar:</b>\n"
-        "/podcast — Koreyscha podkast (Beginner / Intermediate)\n"
-        "/tts — Koreyscha matn yoki rasmni ovozga aylantirish\n"
-        "/drill — So'zlar ro'yxatidan test tuzish (matn/rasm/PDF)\n"
-        "/quiz — Yangi TOPIK II test savoli\n"
-        "/help — To'liq qo'llanma | /stop — Kunlik xabarlarni o'chirish\n\n"
+        "• <b>Koreyscha matn yoki skrinshot yuboring</b> — o'zbekcha tarjima, grammatika tahlili va talaffuz audiosi.\n"
+        "• <b>Koreyscha ovozli xabar yuboring</b> — nutqingizni tekshirib, tabiiy koreyscha variant beraman.\n"
+        "• <b>Har kuni 08:30 da (KST)</b> — InJoon va SunHi bilan 2 kishilik podkast hamda TOPIK II testi.\n\n"
+        "📍 <b>Quyida doimiy menyu:</b> 🎧 Podcast · 📝 Quiz · 🔊 Pronunciation · 📚 Drill · ⚙️ Settings\n"
+        "🔒 <b>Maxfiylik:</b> yuborgan matn, rasm va ovozlaringiz faqat javob tayyorlash uchun ishlatiladi.\n\n"
         "💬 <b>Savol, taklif yoki xatolik bo'lsa:</b> @harusori_support_bot"
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+    # Telegram allows only ONE reply_markup per message, so the share button
+    # goes on the welcome text and the persistent bottom keyboard follows.
+    await update.message.reply_text(
+        msg,
+        parse_mode=ParseMode.HTML,
+        reply_markup=share_inline_keyboard,
+    )
+    await update.message.reply_text(
+        "👇 Quyidagi tugmalardan foydalaning:",
+        reply_markup=MAIN_MENU_KB,
+    )
+
+
+async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    message = update.message or (
+        update.callback_query.message if update.callback_query else None
+    )
+    if message is None:
+        return
+    try:
+        settings = await asyncio.to_thread(get_subscriber_settings, chat_id)
+    except Exception as exc:
+        logger.warning("Failed to load settings for %s: %s", chat_id, exc)
+        await message.reply_text(
+            "⚠️ Sozlamalarni yuklab bo'lmadi. Iltimos, birozdan so'ng qayta urinib ko'ring."
+        )
+        return
+    reply_markup = _build_settings_keyboard(settings["subscribed"], settings["podcast_level"])
+    await message.reply_text(SETTINGS_TEXT, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
+
+def _build_settings_keyboard(subscribed: bool, level: str) -> InlineKeyboardMarkup:
+    daily_label = (
+        "🔔 Kunlik darslar: YOQILGAN" if subscribed else "🔕 Kunlik darslar: O'CHIRILGAN"
+    )
+    beginner_label = "✅ Beginner" if level == "beginner" else "Beginner"
+    intermediate_label = "✅ Intermediate" if level == "intermediate" else "Intermediate"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(daily_label, callback_data="settings:toggle_daily")],
+            [
+                InlineKeyboardButton(beginner_label, callback_data="settings:level:beginner"),
+                InlineKeyboardButton(intermediate_label, callback_data="settings:level:intermediate"),
+            ],
+        ]
+    )
+
+
+async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    data = query.data or ""
+
+    if data == "settings:toggle_daily":
+        await _safe_answer(query, "⏳ Saqlanmoqda...")
+        try:
+            current = await asyncio.to_thread(get_subscriber_settings, chat_id)
+            new_state = not current["subscribed"]
+            await asyncio.to_thread(set_subscription, chat_id, new_state)
+            settings = {
+                "subscribed": new_state,
+                "podcast_level": current["podcast_level"],
+            }
+        except Exception as exc:
+            logger.warning("Failed to toggle daily subscription for %s: %s", chat_id, exc)
+            await query.message.reply_text(
+                "⚠️ Sozlamani o'zgartirib bo'lmadi. Iltimos, qayta urinib ko'ring."
+            )
+            return
+        await _safe_edit_markup(
+            query,
+            SETTINGS_TEXT,
+            reply_markup=_build_settings_keyboard(
+                settings["subscribed"], settings["podcast_level"]
+            ),
+        )
+        return
+
+    if data.startswith("settings:level:"):
+        level = data.split(":", 2)[2]
+        if level not in ("beginner", "intermediate"):
+            await _safe_answer(query, "⚠️ Noto'g'ri daraja.")
+            return
+        await _safe_answer(query, "⏳ Saqlanmoqda...")
+        try:
+            await asyncio.to_thread(set_podcast_level, chat_id, level)
+            settings = await asyncio.to_thread(get_subscriber_settings, chat_id)
+        except Exception as exc:
+            logger.warning("Failed to set podcast level for %s: %s", chat_id, exc)
+            await query.message.reply_text(
+                "⚠️ Sozlamani o'zgartirib bo'lmadi. Iltimos, qayta urinib ko'ring."
+            )
+            return
+        await _safe_edit_markup(
+            query,
+            SETTINGS_TEXT,
+            reply_markup=_build_settings_keyboard(
+                settings["subscribed"], settings["podcast_level"]
+            ),
+        )
+        return
+
+    await _safe_answer(query)
+    await _safe_edit_markup(
+        query,
+        SETTINGS_TEXT,
+        reply_markup=_build_settings_keyboard(True, "intermediate"),
+    )
+
+
+async def _safe_edit_markup(
+    query,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """edit_message_text that ignores 'Message is not modified' BadRequest."""
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            logger.warning("Settings message edit failed: %s", exc)
+
+
+async def action_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    context.user_data["awaiting_tts"] = False
+    context.user_data["awaiting_drill"] = False
+    await _safe_answer(query)
+    try:
+        await query.edit_message_text(
+            "❌ Bekor qilindi.",
+            reply_markup=None,
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            logger.warning("Cancel message edit failed: %s", exc)
+
+
+async def slowtts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    data = query.data or ""
+    token = data.split(":", 1)[1] if ":" in data else ""
+    user_id = query.from_user.id
+    chat_id = update.effective_chat.id
+
+    text = get_slow_tts(token) if re.fullmatch(r"[a-f0-9]+", token) else None
+    if not text:
+        await _safe_answer(query, "⚠️ Audio eskirgan. Matnni qaytadan yuboring.")
+        return
+
+    wait = check_action_cooldown(user_id, "slowtts", 3.0)
+    if wait > 0:
+        await _safe_answer(query, f"⏳ Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    await _safe_answer(query, "🐢 0.8x audio tayyorlanmoqda...")
+    try:
+        audio = await _synthesize_edge_mp3(
+            format_korean_prosody(clean_for_tts(text))[:SLOW_TTS_MAX_CHARS],
+            VOICE_FEMALE_PRIMARY,
+            rate="-20%",
+            pitch="+0Hz",
+            timeout=30.0,
+        )
+        if not audio:
+            raise RuntimeError("empty audio")
+        await context.bot.send_voice(
+            chat_id=chat_id,
+            voice=io.BytesIO(audio),
+            caption=f"🐢 0.8x · {text}"[:1024],
+        )
+    except Exception as exc:
+        logger.warning("Slow TTS failed for %s: %s", chat_id, exc)
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ 0.8x audio yaratib bo'lmadi. Iltimos, qayta urinib ko'ring.",
+            )
+        except Exception:
+            pass
+
+
+async def quiz_next_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user_id = query.from_user.id
+    chat_id = update.effective_chat.id
+
+    wait = check_action_cooldown(user_id, "quiz", 5.0)
+    if wait > 0:
+        await _safe_answer(query, f"⏳ Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    await _safe_answer(query, "⏳ Yangi savol tuzilmoqda...")
+    status = None
+    try:
+        status = await context.bot.send_message(
+            chat_id=chat_id,
+            text="📝 Yangi TOPIK savoli tuzilmoqda...",
+        )
+        quiz = await build_topik_quiz()
+        await send_quiz_to_chat(context.bot, chat_id, quiz)
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.exception("Quiz next callback failed")
+        if status is not None:
+            try:
+                await status.edit_text(f"Xatolik yuz berdi: {exc}")
+            except Exception:
+                pass
+
+
+async def drill_listen_missed_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user_id = query.from_user.id
+    chat_id = update.effective_chat.id
+    last_missed = context.user_data.get("last_missed") or []
+    if not last_missed:
+        await _safe_answer(query, "⚠️ So'zlar topilmadi. Qaytadan /drill yuboring.")
+        return
+
+    wait = check_action_cooldown(user_id, "drill_tts", 5.0)
+    if wait > 0:
+        await _safe_answer(query, f"⏳ Biroz kuting ({wait:.1f} soniya)...")
+        return
+
+    await _safe_answer(query, "🎙 Audio tayyorlanmoqda...")
+
+    words: list[tuple[str, str]] = []
+    total_len = 0
+    for item in last_missed:
+        ko = str(item.get("ko") or "").strip()
+        uz = str(item.get("uz") or "").strip()
+        if not ko:
+            continue
+        add_len = len(ko) + (1 if words else 0)
+        if total_len + add_len > 300:
+            break
+        words.append((ko, uz))
+        total_len += add_len
+
+    if not words:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Tinglash uchun so'z topilmadi.",
+        )
+        return
+
+    spoken = ", ".join(ko for ko, _ in words)
+    caption_parts = [f"🎙 <b>Xato so'zlar ({len(words)} ta):</b>"]
+    for ko, uz in words:
+        caption_parts.append(f"• {html.escape(ko)} — {html.escape(uz)}")
+    caption = "\n".join(caption_parts)[:1024]
+
+    try:
+        audio = await _synthesize_edge_mp3(
+            format_korean_prosody(spoken)[:300],
+            VOICE_FEMALE_PRIMARY,
+            rate="-10%",
+            pitch="+0Hz",
+            timeout=30.0,
+        )
+        if not audio:
+            raise RuntimeError("empty audio")
+        await context.bot.send_voice(
+            chat_id=chat_id,
+            voice=io.BytesIO(audio),
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as exc:
+        logger.warning("Drill listen-missed TTS failed for %s: %s", chat_id, exc)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Audio yaratib bo'lmadi. Iltimos, qayta urinib ko'ring.",
+        )
 
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
@@ -1014,23 +1456,9 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = (
-        "📖 <b>HaruSori — Foydalanish Qo'llanmasi</b>\n\n"
-        "<b>1. Matn va Skrinshot Tahlili</b>\n"
-        "Istalgan koreyscha gap, kitob sahifasi yoki darslik skrinshotini yuboring. Bot uni o'zbek tiliga tarjima qiladi, muhim grammatik qo'shimchalarni tushuntiradi va to'g'ri talaffuz audiosini yuboradi.\n\n"
-        "<b>2. Ovozli Nutq Murabbiyi (Voice Coach)</b>\n"
-        "Telegram mikrofoni orqali koreyscha gapirib yuboring. Bot nima deganingizni yozib ko'rsatadi, xatolaringizni tahlil qiladi va koreys yoshlari kabi tabiiy aytilishini audio qilib beradi.\n\n"
-        "<b>3. Kunlik Avtomatik Dars (08:30 KST)</b>\n"
-        "Har kuni ertalab InJoon va SunHi ishtirokidagi qisqa suhbat (MP3 + matn) hamda bitta TOPIK II testi yuboriladi.\n\n"
-        "<b>Barcha buyruqlar:</b>\n"
-        "• /start — Botni faollashtirish va kunlik darslarga obuna bo'lish\n"
-        "• /podcast — Hoziroq yangi 2 kishilik podkast tinglash\n"
-        "• /quiz — Hoziroq TOPIK II test savolini yechish\n"
-        "• /tts &lt;matn&gt; — Koreyscha so'z yoki gap talaffuzini tinglash\n"
-        "• /drill — Koreyscha so'zlar ro'yxatidan (matn, rasm yoki PDF) shaxsiy test tuzish\n"
-        "• /stop — Kunlik avtomatik xabarlarni to'xtatish\n"
-        "• /resume — Kunlik avtomatik xabarlarni qayta yoqish\n"
-        "• /help — Ushbu qo'llanmani ko'rish\n\n"
-        "💬 <b>Texnik yordam va aloqa:</b> @harusori_support_bot"
+        "Koreyscha matn, rasm yoki ovozli xabar yuboring — darhol yordam beraman!\n\n"
+        "Yoki pastdagi tugmalardan foydalaning: Podcast · Quiz · Drill · Pronunciation · Settings.\n\n"
+        "💬 <b>Savol va aloqa:</b> @harusori_support_bot"
     )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
@@ -1120,7 +1548,8 @@ async def _deliver_podcast(
 
 async def podcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
-    arg = context.args[0].strip().lower() if context.args else ""
+    args = context.args or []
+    arg = args[0].strip().lower() if args else ""
 
     if arg in PODCAST_BEGINNER_ARGS:
         level = "beginner"
@@ -1427,7 +1856,8 @@ async def drill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "📚 Koreyscha so'zlar ro'yxatini matn, rasm (foto) yoki PDF ko'rinishida yuboring — "
         "tarjimalarini topib, test tuzib beraman! (60 tagacha so'z qabul qilinadi, har bir raundda 20 tagacha savol.)\n\n"
-        "Bekor qilish uchun /cancel yuboring."
+        "Bekor qilish uchun /cancel yuboring.",
+        reply_markup=CANCEL_INLINE_KB,
     )
 
 
@@ -1490,6 +1920,10 @@ async def handle_drill_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data or ""
+
+    if data == "drill:listen_missed":
+        await drill_listen_missed_callback(update, context)
+        return
 
     if data == "drill:cancel":
         for key in ("active_drill", "drill_words", "drill_distractors", "last_missed"):
@@ -1597,6 +2031,14 @@ async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 )
             ]
         )
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    "🎙 Xato so'zlarni tinglash",
+                    callback_data="drill:listen_missed",
+                )
+            ]
+        )
     buttons.append([InlineKeyboardButton("🔄 Yana mashq qilish", callback_data="drill:start")])
     buttons.append([InlineKeyboardButton("✅ Mashqni tugatish", callback_data="drill:finish")])
     await _safe_edit_drill(
@@ -1620,10 +2062,12 @@ async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) 
     audio_path = None
     try:
         audio_path = await synthesize_korean(spoken)
+        slow_kb = slow_tts_keyboard(spoken)
         with open(audio_path, "rb") as audio_file:
             await message.reply_voice(
                 voice=audio_file,
                 caption=f"🔊 {spoken}"[:1024],
+                reply_markup=slow_kb,
             )
     except Exception as exc:
         logger.exception("TTS command failed")
@@ -1634,13 +2078,15 @@ async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) 
 
 
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (update.message.text or "").partition(" ")[2].strip()
+    args = context.args or []
+    text = " ".join(args).strip() or (update.message.text or "").partition(" ")[2].strip()
     if not text:
         context.user_data["awaiting_tts"] = True
         context.user_data["awaiting_drill"] = False
         await update.message.reply_text(
             "🎙 Koreyscha so'z, gap yoki rasm yuboring — men uni ovozga aylantirib beraman!\n\n"
-            "Bekor qilish uchun /cancel yuboring."
+            "Bekor qilish uchun /cancel yuboring.",
+            reply_markup=CANCEL_INLINE_KB,
         )
         return
 
@@ -1713,10 +2159,12 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         spoken = extracted_text[:300]
         audio_path = await synthesize_korean(spoken)
+        slow_kb = slow_tts_keyboard(spoken)
         with open(audio_path, "rb") as audio_file:
             await update.message.reply_voice(
                 voice=audio_file,
                 caption=f"🔊 {spoken}"[:1024],
+                reply_markup=slow_kb,
             )
         try:
             await status_msg.delete()
@@ -1751,6 +2199,27 @@ async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+
+    # Layer 2 persistent menu buttons: route BEFORE awaiting_* states, cooldown
+    # and Gemini chat so button labels are never sent to the model.
+    btn_text = (update.message.text or "").strip()
+    if not update.message.photo and btn_text in MENU_BUTTONS:
+        context.user_data["awaiting_tts"] = False
+        context.user_data["awaiting_drill"] = False
+        if btn_text == BTN_PODCAST:
+            await podcast_cmd(update, context)
+        elif btn_text == BTN_QUIZ:
+            await quiz_cmd(update, context)
+        elif btn_text == BTN_TTS:
+            await tts_cmd(update, context)
+        elif btn_text == BTN_DRILL:
+            await drill_cmd(update, context)
+        elif btn_text == BTN_SETTINGS:
+            await settings_cmd(update, context)
+        return
+
     if not update.message.photo and update.message.text and context.user_data.pop("awaiting_drill", False):
         wait = check_cooldown(update.effective_user.id)
         if wait > 0:
@@ -1899,13 +2368,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def post_init(application: Application) -> None:
     commands = [
-        BotCommand("start", "Botni ishga tushirish va obuna bo'lish"),
-        BotCommand("podcast", "2 kishilik koreyscha podkast olish"),
-        BotCommand("quiz", "TOPIK II test savolini ishlash"),
-        BotCommand("tts", "Koreyscha matn talaffuzini tinglash"),
-        BotCommand("help", "To'liq qo'llanma va imkoniyatlar"),
-        BotCommand("stop", "Kunlik podkast va testlarni to'xtatish"),
-        BotCommand("resume", "Kunlik xabarlarni qayta yoqish"),
+        BotCommand("start", "Asosiy menyuni ochish"),
+        BotCommand("podcast", "2 kishilik koreyscha podkast"),
+        BotCommand("quiz", "TOPIK II test savoli"),
+        BotCommand("tts", "Koreyscha matn yoki rasm talaffuzi"),
+        BotCommand("drill", "So'zlar ro'yxatidan shaxsiy test"),
+        BotCommand("help", "Qisqa yo'riqnoma"),
     ]
     try:
         await application.bot.set_my_commands(commands)
@@ -1963,10 +2431,15 @@ def main() -> None:
         CallbackQueryHandler(podcast_level_callback, pattern=r"^podcast:(beginner|intermediate)$")
     )
     app.add_handler(CommandHandler("quiz", quiz_cmd))
+    app.add_handler(CallbackQueryHandler(quiz_next_callback, pattern=r"^quiz:next$"))
     app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("drill", drill_cmd))
     app.add_handler(CallbackQueryHandler(drill_callback, pattern=r"^drill:"))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CallbackQueryHandler(settings_callback, pattern=r"^settings:"))
+    app.add_handler(CallbackQueryHandler(action_cancel_callback, pattern=r"^action:cancel$"))
+    app.add_handler(CallbackQueryHandler(slowtts_callback, pattern=r"^slowtts:[a-f0-9]+$"))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_drill_pdf))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(

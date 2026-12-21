@@ -6,6 +6,9 @@ import psycopg
 
 logger = logging.getLogger(__name__)
 
+VALID_PODCAST_LEVELS = ("beginner", "intermediate")
+DEFAULT_PODCAST_LEVEL = "intermediate"
+
 
 def _get_conn():
     return psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, connect_timeout=10)
@@ -42,6 +45,9 @@ def init_db() -> None:
                 );
                 """
             )
+            cur.execute(
+                "ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS podcast_level TEXT NOT NULL DEFAULT 'intermediate';"
+            )
 
     _run_with_retry(_op)
 
@@ -66,8 +72,50 @@ def set_subscription(chat_id: int, subscribed: bool) -> None:
     def _op() -> None:
         with _get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE subscribers SET subscribed = %s WHERE chat_id = %s;",
-                (subscribed, chat_id),
+                """
+                INSERT INTO subscribers (chat_id, first_name, subscribed)
+                VALUES (%s, '', %s)
+                ON CONFLICT (chat_id)
+                DO UPDATE SET subscribed = EXCLUDED.subscribed;
+                """,
+                (chat_id, subscribed),
+            )
+
+    _run_with_retry(_op)
+
+
+def get_subscriber_settings(chat_id: int) -> dict:
+    def _op() -> dict:
+        with _get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT subscribed, podcast_level FROM subscribers WHERE chat_id = %s;",
+                (chat_id,),
+            )
+            row = cur.fetchone()
+        if not row:
+            return {"subscribed": True, "podcast_level": DEFAULT_PODCAST_LEVEL}
+        subscribed, podcast_level = row[0], row[1]
+        if podcast_level not in VALID_PODCAST_LEVELS:
+            podcast_level = DEFAULT_PODCAST_LEVEL
+        return {"subscribed": bool(subscribed), "podcast_level": podcast_level}
+
+    return _run_with_retry(_op)
+
+
+def set_podcast_level(chat_id: int, level: str) -> None:
+    if level not in VALID_PODCAST_LEVELS:
+        raise ValueError(f"Invalid podcast level: {level!r}")
+
+    def _op() -> None:
+        with _get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO subscribers (chat_id, first_name, subscribed, podcast_level)
+                VALUES (%s, '', TRUE, %s)
+                ON CONFLICT (chat_id)
+                DO UPDATE SET podcast_level = EXCLUDED.podcast_level;
+                """,
+                (chat_id, level),
             )
 
     _run_with_retry(_op)
@@ -78,5 +126,22 @@ def get_active_subscribers() -> list[int]:
         with _get_conn() as conn, conn.cursor() as cur:
             cur.execute("SELECT chat_id FROM subscribers WHERE subscribed = TRUE;")
             return [row[0] for row in cur.fetchall()]
+
+    return _run_with_retry(_op)
+
+
+def get_active_subscribers_with_level() -> list[tuple[int, str]]:
+    def _op() -> list[tuple[int, str]]:
+        with _get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT chat_id, podcast_level FROM subscribers WHERE subscribed = TRUE;"
+            )
+            rows = cur.fetchall()
+        result: list[tuple[int, str]] = []
+        for chat_id, podcast_level in rows:
+            if podcast_level not in VALID_PODCAST_LEVELS:
+                podcast_level = DEFAULT_PODCAST_LEVEL
+            result.append((chat_id, podcast_level))
+        return result
 
     return _run_with_retry(_op)
