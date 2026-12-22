@@ -120,7 +120,12 @@ class TTLCache:
 EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
-PODCAST_LOCK = asyncio.Lock()
+# One lock per level: generating a beginner episode no longer blocks an
+# intermediate request (and the daily broadcast can build both in parallel).
+PODCAST_LOCKS: dict[str, asyncio.Lock] = {
+    "beginner": asyncio.Lock(),
+    "intermediate": asyncio.Lock(),
+}
 PODCAST_CACHE = TTLCache(maxsize=4, ttl=3600)  # 60-minute level-keyed podcast cache
 RECENT_PODCAST_TOPICS: deque[str] = deque(maxlen=10)
 PODCAST_USER_COOLDOWN: dict[int, float] = {}
@@ -845,7 +850,7 @@ async def get_or_create_podcast(
             cached["title_uz"],
         )
 
-    async with PODCAST_LOCK:
+    async with PODCAST_LOCKS[level]:
         cached = None if force_refresh else PODCAST_CACHE.get(level)
         if cached is not None and (user_id is None or user_id not in cached["heard_users"]):
             if user_id is not None:
@@ -911,7 +916,7 @@ async def get_or_create_podcast(
             "title_uz": title_uz,
             "heard_users": {user_id} if user_id is not None else set(),
         }
-        gc.collect()
+        await asyncio.to_thread(gc.collect)  # keep the GC pause off the event loop
         return audio_bytes, filename, caption, title_uz
 
 
@@ -954,13 +959,21 @@ async def _send_podcast_to_chat(
             parse_mode=ParseMode.HTML,
         )
     )
-    await _with_retry_after(
-        lambda: bot.send_message(
-            chat_id=chat_id,
-            text=caption,
-            parse_mode=ParseMode.HTML,
+    try:
+        await _with_retry_after(
+            lambda: bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                parse_mode=ParseMode.HTML,
+            )
         )
-    )
+    except BadRequest:
+        # A 4000-char slice can cut an HTML tag/entity in half; resend the
+        # transcript as plain text so the drop still lands.
+        plain = html.unescape(re.sub(r"<[^>]+>", "", caption))
+        await _with_retry_after(
+            lambda: bot.send_message(chat_id=chat_id, text=plain[:4096])
+        )
 
 
 async def build_topik_quiz() -> TopikQuiz:
@@ -1045,18 +1058,49 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         by_level["beginner" if level == "beginner" else "intermediate"].append(chat_id)
 
     total = len(rows)
-    logger.info("Starting daily broadcast to %d subscribers...", total)
-    for level in ("beginner", "intermediate"):
-        chat_ids = by_level[level]
-        if not chat_ids:
-            logger.info("No %s subscribers; skipping that level.", level)
+    levels = [lvl for lvl in ("beginner", "intermediate") if by_level[lvl]]
+    logger.info(
+        "Starting daily broadcast to %d subscribers (%s)...", total, ", ".join(levels)
+    )
+
+    # Prepare everything concurrently: both level podcasts and the shared quiz
+    # (one quiz serves every subscriber) are independent, so they overlap
+    # instead of running back-to-back. return_exceptions=True keeps one
+    # failing piece from cancelling the others.
+    jobs = [
+        get_or_create_podcast(user_id=None, force_refresh=True, level=lvl)
+        for lvl in levels
+    ]
+    jobs.append(build_topik_quiz())
+    results: list = await asyncio.gather(*jobs, return_exceptions=True)
+
+    packs: dict[str, tuple[bytes, str, str, str]] = {}
+    for lvl, result in zip(levels, results[: len(levels)]):
+        if isinstance(result, BaseException):
+            logger.error("Daily broadcast podcast failed for level %s: %s", lvl, result)
+        else:
+            packs[lvl] = result
+
+    quiz_result = results[-1]
+    quiz: TopikQuiz | None = None
+    if isinstance(quiz_result, BaseException):
+        logger.error("Daily broadcast quiz failed: %s", quiz_result)
+    else:
+        quiz = quiz_result
+
+    for level in levels:
+        pack = packs.get(level)
+        if pack is None:
             continue
-        try:
-            audio_bytes, filename, caption_html, title_uz = await get_or_create_podcast(
-                user_id=None, force_refresh=True, level=level
-            )
-            quiz = await build_topik_quiz()
-            for chat_id in chat_ids:
+        audio_bytes, filename, caption_html, title_uz = pack
+        chat_ids = by_level[level]
+
+        # Bounded fan-out: up to 4 chats at once so a big subscriber list
+        # finishes much faster while staying well under Telegram flood limits.
+        deliver_sem = asyncio.Semaphore(4)
+
+        async def _deliver(chat_id: int, quiz_item: TopikQuiz | None) -> None:
+            async with deliver_sem:
                 try:
                     await _send_podcast_to_chat(
                         context.bot,
@@ -1066,14 +1110,15 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         caption_html,
                         title_uz,
                     )
-                    await _with_retry_after(
-                        lambda cid=chat_id: send_quiz_to_chat(context.bot, cid, quiz)
-                    )
+                    if quiz_item is not None:
+                        await _with_retry_after(
+                            lambda: send_quiz_to_chat(context.bot, chat_id, quiz_item)
+                        )
                     await asyncio.sleep(0.1)
                 except Exception as user_exc:
                     logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
-        except Exception:
-            logger.exception("Daily broadcast generation failed for level %s", level)
+
+        await asyncio.gather(*(_deliver(chat_id, quiz) for chat_id in chat_ids))
 
 
 async def _safe_upsert_subscriber(chat_id: int, first_name: str | None) -> None:
@@ -1219,10 +1264,17 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     await _safe_answer(query)
+    try:
+        settings = await asyncio.to_thread(get_subscriber_settings, chat_id)
+    except Exception as exc:
+        logger.warning("Failed to reload settings for %s: %s", chat_id, exc)
+        return
     await _safe_edit_markup(
         query,
         SETTINGS_TEXT,
-        reply_markup=_build_settings_keyboard(True, "intermediate"),
+        reply_markup=_build_settings_keyboard(
+            settings["subscribed"], settings["podcast_level"]
+        ),
     )
 
 
@@ -1872,15 +1924,21 @@ def _extract_pdf_text_sync(pdf_bytes: bytes) -> str:
 
 
 async def handle_drill_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if message is None:
+        return
     if not context.user_data.pop("awaiting_drill", False):
+        await message.reply_text(
+            "📄 PDF dan test tuzish uchun avval /drill buyrug'ini yuboring, keyin PDF ni jo'nating."
+        )
         return
 
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
-        await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
+        await message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
         return
 
-    doc = update.message.document
+    doc = message.document
     if not doc:
         return
     if doc.file_size and doc.file_size > MAX_DRILL_PDF_BYTES:
@@ -2077,17 +2135,32 @@ async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) 
             os.remove(audio_path)
 
 
+async def _prompt_tts_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    if message is None:
+        return
+    context.user_data["awaiting_tts"] = True
+    context.user_data["awaiting_drill"] = False
+    await message.reply_text(
+        "🎙 Koreyscha so'z, gap yoki rasm yuboring — men uni ovozga aylantirib beraman!\n\n"
+        "Bekor qilish uchun /cancel yuboring.",
+        reply_markup=CANCEL_INLINE_KB,
+    )
+
+
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    args = context.args or []
-    text = " ".join(args).strip() or (update.message.text or "").partition(" ")[2].strip()
+    message = update.message
+    if message is None:
+        return
+    text = " ".join(context.args or []).strip()
     if not text:
-        context.user_data["awaiting_tts"] = True
-        context.user_data["awaiting_drill"] = False
-        await update.message.reply_text(
-            "🎙 Koreyscha so'z, gap yoki rasm yuboring — men uni ovozga aylantirib beraman!\n\n"
-            "Bekor qilish uchun /cancel yuboring.",
-            reply_markup=CANCEL_INLINE_KB,
-        )
+        # Only a real /tts command may carry inline text; never treat other
+        # message text (e.g. a menu button label) as Korean input.
+        raw = (message.text or "").strip()
+        if raw.lower().startswith("/tts"):
+            text = raw.partition(" ")[2].strip()
+    if not text:
+        await _prompt_tts_input(update, context)
         return
 
     context.user_data["awaiting_tts"] = False
@@ -2213,7 +2286,7 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         elif btn_text == BTN_QUIZ:
             await quiz_cmd(update, context)
         elif btn_text == BTN_TTS:
-            await tts_cmd(update, context)
+            await _prompt_tts_input(update, context)
         elif btn_text == BTN_DRILL:
             await drill_cmd(update, context)
         elif btn_text == BTN_SETTINGS:
@@ -2391,12 +2464,16 @@ async def post_init(application: Application) -> None:
             logger.warning("Failed to send startup admin ping: %s", exc)
 
 
-def main() -> None:
-    threading.Thread(target=start_health_server, daemon=True).start()
+def _reset_async_primitives() -> None:
+    """Rebuild loop-bound asyncio primitives for a fresh event loop."""
+    global GEMINI_PACE_LOCK, PODCAST_LOCKS, MEDIA_SEMAPHORE, AUDIO_SEMAPHORE
+    GEMINI_PACE_LOCK = asyncio.Lock()
+    PODCAST_LOCKS = {"beginner": asyncio.Lock(), "intermediate": asyncio.Lock()}
+    MEDIA_SEMAPHORE = asyncio.Semaphore(4)
+    AUDIO_SEMAPHORE = asyncio.Semaphore(3)
 
-    init_db()
-    logger.info("Neon database initialized.")
 
+def _build_application() -> Application:
     app = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
@@ -2445,8 +2522,23 @@ def main() -> None:
     app.add_handler(
         MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, handle_text_or_photo)
     )
+    return app
+
+
+def main() -> None:
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    init_db()
+    logger.info("Neon database initialized.")
+
     while True:
         try:
+            # run_polling() closes its event loop on exit and a shut-down
+            # Application/Updater cannot be restarted, so every attempt needs
+            # a brand-new loop, fresh loop-bound primitives and a new app.
+            asyncio.set_event_loop(asyncio.new_event_loop())
+            _reset_async_primitives()
+            app = _build_application()
             logger.info("HaruSori bot polling started.")
             app.run_polling(drop_pending_updates=False, bootstrap_retries=-1)
             break

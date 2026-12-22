@@ -47,7 +47,7 @@ Built with **python-telegram-bot** (`21.10` with `job-queue`), **Google GenAI** 
   - **25 Curated Real-Life Scenarios:** Rotates across 25 topics (`PODCAST_TOPICS`) while avoiding the last 10 generated topics (`RECENT_PODCAST_TOPICS`).
   - **Pure-Korean & Register Guard:** Enforces pure Hangul dialogue (`해요체` with `선희 씨` / `인준 씨`) and strips accidental non-whitelisted Latin tokens before synthesis.
   - **Hybrid Audio Engine:** Uses Gemini native multi-speaker TTS (`gemini-3.1-flash-tts-preview` → `gemini-2.5-flash-preview-tts`, 24 kHz mono WAV) with automatic fallback to `edge-tts`: one fixed voice per host (`ko-KR-HyunsuMultilingualNeural` for InJoon, `ko-KR-SunHiNeural` for SunHi), **one edge-tts call per whole turn** with steady pitch (`+0Hz`), slower rates for Beginner (`-12%` / `-10%`) vs Intermediate (`-2%` / `+0%`), ~350 ms silent MP3 turn gaps, and Korean connector prosody (`format_korean_prosody`).
-  - **Single-Flight Coalesced Cache:** Shares the latest episode per level for 60 minutes (`PODCAST_CACHE` + `PODCAST_LOCK`) across simultaneous new listeners while generating fresh episodes for repeat listeners (`heard_users` tracking).
+  - **Single-Flight Coalesced Cache:** Shares the latest episode per level for 60 minutes (`PODCAST_CACHE` + per-level `PODCAST_LOCKS`) across simultaneous new listeners while generating fresh episodes for repeat listeners (`heard_users` tracking).
   - **Audio-First Delivery:** Sends audio first with dynamic episode metadata, attaching the full caption when `<= 1024` chars or placing the transcript below the audio when longer.
 - **TOPIK II Quiz Polls (`/quiz` & Daily Drop):** Generates 4-option intermediate TOPIK II multiple-choice questions with Uzbek explanations, validates 4 distinct options, and sends anonymous Telegram quiz polls. Poll questions never contain HTML; target words/phrases are wrapped in Korean corner brackets `「...」` (`다음 「 」 안의 부분과 의미가 비슷한 것을 고르십시오.`), and a safety guard converts any stray `<u>` markers and strips all HTML tags before `send_poll`.
 - **5-Model Rotation & Burst Pacing:** Round-robins `LITE_MODELS` (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`) followed by `FLASH_BACKUP_MODELS` (`gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.8-flash`) with a `10 s` timeout per model, global `0.85 s` request pacing (`GEMINI_PACE_LOCK`), and 2-pass rate-limit retry.
@@ -55,7 +55,7 @@ Built with **python-telegram-bot** (`21.10` with `job-queue`), **Google GenAI** 
   - Early HTTP health server startup before DB initialization, with a 30-second event-loop heartbeat (`LAST_HEARTBEAT`) returning `503 STALLED` on `/health` if stalled `> 120 s`.
   - Neon cold-start retry wrapper in `db.py` (`connect_timeout=10`, up to 5 attempts with capped linear backoff); every DB call is offloaded with `asyncio.to_thread`.
   - Non-blocking `/start` subscriber upsert, Telegram `RetryAfter` handling, `MEDIA_SEMAPHORE(4)`, `AUDIO_SEMAPHORE(3)` (acquired in exactly one layer — `_synthesize_edge_mp3` — with a 30 s timeout around every edge-tts stream), per-user cooldowns (`2.5 s` general, `15.0 s` `/podcast`), and a separate bounded `ACTION_COOLDOWN` for inline buttons. Callback handlers always answer the query before slow work and catch `BadRequest` on `"Message is not modified"`.
-  - Zero-drop polling recovery (`drop_pending_updates=False`).
+  - Zero-drop polling recovery (`drop_pending_updates=False`). The crash-restart loop rebuilds a fresh event loop, fresh asyncio primitives and a fresh `Application` on every attempt (`run_polling` closes its loop on exit and a shut-down `Application` cannot be reused).
 - **Support & Admin Tools:** Links `@harusori_support_bot` in `/start` and `/help`; provides hidden admin-only `/stats` and `/broadcast` commands gated by `ADMIN_ID` (with startup ping on boot).
 
 ---
@@ -128,7 +128,7 @@ flowchart LR
 ### Scheduled Jobs, Callbacks & HTTP Health Endpoints
 
 - **Heartbeat Job (`heartbeat_job`):** Runs every `30 s` (first run after `5 s`) to refresh `LAST_HEARTBEAT`.
-- **Daily Broadcast (`daily_broadcast_job`):** Runs daily at `08:30 KST` (`UTC+9`). Loads `(chat_id, podcast_level)` via `get_active_subscribers_with_level()`, groups subscribers by level, and generates a fresh podcast (`force_refresh=True`) and a TOPIK II quiz **only for levels with at least one subscriber**, with per-level error isolation and `0.1 s` send pacing.
+- **Daily Broadcast (`daily_broadcast_job`):** Runs daily at `08:30 KST` (`UTC+9`). Loads `(chat_id, podcast_level)` via `get_active_subscribers_with_level()`, groups subscribers by level, and prepares every needed level podcast (`force_refresh=True`) plus **one shared TOPIK II quiz** concurrently (`asyncio.gather(..., return_exceptions=True)`), then delivers with bounded fan-out (4 concurrent chats) and `0.1 s` pacing; a failing level or quiz never blocks the rest.
 - **Callback handlers:** `podcast:(beginner|intermediate)`, `quiz:next`, `drill:*`, `settings:*`, `action:cancel`, `slowtts:[a-f0-9]+` — all answer the callback before slow work.
 - **Health Server (`HealthHandler` on `0.0.0.0:$PORT`):**
   - `GET /health` / `HEAD /health`: Returns `200 OK` if heartbeat age `<= 120 s`, or `503 STALLED` if `> 120 s`.
