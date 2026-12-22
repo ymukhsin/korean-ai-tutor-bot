@@ -32,7 +32,6 @@ Built with **python-telegram-bot** (`21.10` with `job-queue`), **Google GenAI** 
 3. **Layer 3 — Inline Action Buttons:**
    - `⚙️ Settings` — daily-lessons toggle (`settings:toggle_daily`) and podcast level selector (`settings:level:beginner` / `settings:level:intermediate`); changes are saved to `subscribers` and the keyboard updates in place.
    - `❌ Bekor qilish` (`action:cancel`) on the `/tts` and `/drill` waiting prompts.
-   - `🐢 0.8x sekinroq` (`slowtts:<token>`) under `/tts` and explanation voice notes — zero Gemini cost; re-synthesizes with `ko-KR-SunHiNeural`, `rate="-20%"`, `pitch="+0Hz"`. Tokens are cached in RAM for 1 hour (`SLOW_TTS_CACHE`, max 300 entries, 300-char Korean text cap).
    - `🔄 Keyingi savol` (`quiz:next`) under every TOPIK quiz poll.
    - `🎙 Xato so'zlarni tinglash` (`drill:listen_missed`) above the finish button on `/drill` results when there are missed words — sends a new voice message with the missed words (`ko-KR-SunHiNeural`, `rate="-10%"`) without touching the results message.
 
@@ -78,7 +77,7 @@ flowchart LR
 
     BOT -->|Text / Vision / Quiz / Podcast Script / Drill JSON\n5-Model Rotation + Pacing| GEMINI["Google Gemini API"]
     BOT -->|Primary Podcast WAV\n24kHz Multi-Speaker| GEMINI_TTS["Gemini TTS\n3.1 / 2.5 Preview"]
-    BOT -->|Voice Notes, 0.8x, Drill Audio & Fallback MP3\nOne edge-tts call per turn, +0Hz pitch\nAUDIO_SEMAPHORE=3| EDGE["edge-tts\nHyunsu / SunHi"]
+    BOT -->|Voice Notes, Drill Audio & Fallback MP3\nOne edge-tts call per turn, +0Hz pitch\nAUDIO_SEMAPHORE=3| EDGE["edge-tts\nHyunsu / SunHi"]
     BOT -->|Thread-Offloaded + Retry Wrapper| DB["db.py -> Neon PostgreSQL\n(subscribers + podcast_level)"]
 ```
 
@@ -122,14 +121,14 @@ flowchart LR
 | `/stats` | Admin (`ADMIN_ID`) | Shows active subscriber count, process RSS RAM (MB), and current KST time (or prints caller ID if `ADMIN_ID=0`) |
 | `/broadcast` | Admin (`ADMIN_ID`) | Sends HTML text or copies the replied message to all active subscribers |
 | Bottom buttons | Public | `🎧 Podcast`, `📝 Quiz`, `🔊 Pronunciation`, `📚 Drill`, `⚙️ Settings` — routed before pending states, cooldown, or Gemini |
-| Korean Text / Photo | Public | `2.5 s` cooldown; analyzes text/image via Gemini (`EXPLAIN_CACHE` for plain text) + background pronunciation voice with `🐢 0.8x` button |
+| Korean Text / Photo | Public | `2.5 s` cooldown; analyzes text/image via Gemini (`EXPLAIN_CACHE` for plain text) + background pronunciation voice |
 | Korean Voice (`.ogg`) | Public | `2.5 s` cooldown, `3 MB` limit; transcribes, coaches in Uzbek, and sends native shadowing voice |
 
 ### Scheduled Jobs, Callbacks & HTTP Health Endpoints
 
 - **Heartbeat Job (`heartbeat_job`):** Runs every `30 s` (first run after `5 s`) to refresh `LAST_HEARTBEAT`.
 - **Daily Broadcast (`daily_broadcast_job`):** Runs daily at `08:30 KST` (`UTC+9`). Loads `(chat_id, podcast_level)` via `get_active_subscribers_with_level()`, groups subscribers by level, and prepares every needed level podcast (`force_refresh=True`) plus **one shared TOPIK II quiz** concurrently (`asyncio.gather(..., return_exceptions=True)`), then delivers with bounded fan-out (4 concurrent chats) and `0.1 s` pacing; a failing level or quiz never blocks the rest.
-- **Callback handlers:** `podcast:(beginner|intermediate)`, `quiz:next`, `drill:*`, `settings:*`, `action:cancel`, `slowtts:[a-f0-9]+` — all answer the callback before slow work.
+- **Callback handlers:** `podcast:(beginner|intermediate)`, `quiz:next`, `drill:*`, `settings:*`, `action:cancel` — all answer the callback before slow work.
 - **Health Server (`HealthHandler` on `0.0.0.0:$PORT`):**
   - `GET /health` / `HEAD /health`: Returns `200 OK` if heartbeat age `<= 120 s`, or `503 STALLED` if `> 120 s`.
   - Any other `GET` / `HEAD` path (e.g. `/`): Returns `200 OK`.

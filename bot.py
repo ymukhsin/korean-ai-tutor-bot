@@ -215,12 +215,6 @@ SETTINGS_TEXT = (
 ACTION_COOLDOWN: dict[tuple[int, str], float] = {}
 ACTION_COOLDOWN_MAX_ENTRIES = 500
 
-# Bounded RAM cache for 0.8x re-renders: token -> (created_at, korean_text)
-SLOW_TTS_CACHE: dict[str, tuple[float, str]] = {}
-SLOW_TTS_TTL_SECONDS = 3600.0
-SLOW_TTS_MAX_ENTRIES = 300
-SLOW_TTS_MAX_CHARS = 300
-
 client = genai.Client(api_key=GEMINI_API_KEY)
 user_last_request: dict[int, float] = {}
 MEDIA_SEMAPHORE = asyncio.Semaphore(4)
@@ -378,47 +372,6 @@ def check_action_cooldown(user_id: int, action: str, cooldown: float) -> float:
     return 0.0
 
 
-def _prune_slow_tts_cache(now: float) -> None:
-    expired = [tok for tok, (created_at, _) in SLOW_TTS_CACHE.items() if now - created_at > SLOW_TTS_TTL_SECONDS]
-    for tok in expired:
-        SLOW_TTS_CACHE.pop(tok, None)
-
-
-def register_slow_tts(tts_text: str) -> str | None:
-    """Store Korean TTS text under a short token for the 0.8x inline button."""
-    text = (tts_text or "").strip()[:SLOW_TTS_MAX_CHARS]
-    if not text or not re.search(r"[가-힣]", text):
-        return None
-    now = time.monotonic()
-    _prune_slow_tts_cache(now)
-    while len(SLOW_TTS_CACHE) >= SLOW_TTS_MAX_ENTRIES:
-        SLOW_TTS_CACHE.pop(next(iter(SLOW_TTS_CACHE)), None)
-    token = uuid.uuid4().hex[:8]
-    SLOW_TTS_CACHE[token] = (now, text)
-    return token
-
-
-def get_slow_tts(token: str) -> str | None:
-    entry = SLOW_TTS_CACHE.get(token)
-    if entry is None:
-        return None
-    created_at, text = entry
-    if time.monotonic() - created_at > SLOW_TTS_TTL_SECONDS:
-        SLOW_TTS_CACHE.pop(token, None)
-        return None
-    return text
-
-
-def slow_tts_keyboard(tts_text: str) -> InlineKeyboardMarkup | None:
-    """Inline '🐢 0.8x sekinroq' keyboard for an audio reply (None if not Korean)."""
-    token = register_slow_tts(tts_text)
-    if not token:
-        return None
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🐢 0.8x sekinroq", callback_data=f"slowtts:{token}")]]
-    )
-
-
 async def _safe_answer(query, text: str = "", show_alert: bool = False) -> None:
     """answer() the callback query first so buttons never spin, swallowing BadRequest."""
     try:
@@ -571,13 +524,11 @@ async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) 
     audio_path = None
     try:
         audio_path = await synthesize_korean(tts_text)
-        slow_kb = slow_tts_keyboard(tts_text)
         with open(audio_path, "rb") as audio_file:
             await bot.send_voice(
                 chat_id=chat_id,
                 voice=audio_file,
                 caption=caption,
-                reply_markup=slow_kb,
             )
     except Exception as exc:
         logger.warning("Background TTS voice delivery failed: %s", exc)
@@ -595,7 +546,7 @@ async def _synthesize_edge_mp3(
 ) -> bytes:
     """Single layer for AUDIO_SEMAPHORE + a 30s wait_for around edge-tts.
 
-    Every caller (podcast turns, /tts, 0.8x slow button, drill listen button)
+    Every caller (podcast turns, /tts, drill listen button)
     goes through here so the semaphore is acquired exactly once and a stalled
     stream can never hold it forever.
     """
@@ -1308,50 +1259,6 @@ async def action_cancel_callback(update: Update, context: ContextTypes.DEFAULT_T
     except BadRequest as exc:
         if "Message is not modified" not in str(exc):
             logger.warning("Cancel message edit failed: %s", exc)
-
-
-async def slowtts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    data = query.data or ""
-    token = data.split(":", 1)[1] if ":" in data else ""
-    user_id = query.from_user.id
-    chat_id = update.effective_chat.id
-
-    text = get_slow_tts(token) if re.fullmatch(r"[a-f0-9]+", token) else None
-    if not text:
-        await _safe_answer(query, "⚠️ Audio eskirgan. Matnni qaytadan yuboring.")
-        return
-
-    wait = check_action_cooldown(user_id, "slowtts", 3.0)
-    if wait > 0:
-        await _safe_answer(query, f"⏳ Biroz kuting ({wait:.1f} soniya)...")
-        return
-
-    await _safe_answer(query, "🐢 0.8x audio tayyorlanmoqda...")
-    try:
-        audio = await _synthesize_edge_mp3(
-            format_korean_prosody(clean_for_tts(text))[:SLOW_TTS_MAX_CHARS],
-            VOICE_FEMALE_PRIMARY,
-            rate="-20%",
-            pitch="+0Hz",
-            timeout=30.0,
-        )
-        if not audio:
-            raise RuntimeError("empty audio")
-        await context.bot.send_voice(
-            chat_id=chat_id,
-            voice=io.BytesIO(audio),
-            caption=f"🐢 0.8x · {text}"[:1024],
-        )
-    except Exception as exc:
-        logger.warning("Slow TTS failed for %s: %s", chat_id, exc)
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="⚠️ 0.8x audio yaratib bo'lmadi. Iltimos, qayta urinib ko'ring.",
-            )
-        except Exception:
-            pass
 
 
 async def quiz_next_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2120,12 +2027,10 @@ async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) 
     audio_path = None
     try:
         audio_path = await synthesize_korean(spoken)
-        slow_kb = slow_tts_keyboard(spoken)
         with open(audio_path, "rb") as audio_file:
             await message.reply_voice(
                 voice=audio_file,
                 caption=f"🔊 {spoken}"[:1024],
-                reply_markup=slow_kb,
             )
     except Exception as exc:
         logger.exception("TTS command failed")
@@ -2232,12 +2137,10 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         spoken = extracted_text[:300]
         audio_path = await synthesize_korean(spoken)
-        slow_kb = slow_tts_keyboard(spoken)
         with open(audio_path, "rb") as audio_file:
             await update.message.reply_voice(
                 voice=audio_file,
                 caption=f"🔊 {spoken}"[:1024],
-                reply_markup=slow_kb,
             )
         try:
             await status_msg.delete()
@@ -2516,7 +2419,6 @@ def _build_application() -> Application:
     app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CallbackQueryHandler(settings_callback, pattern=r"^settings:"))
     app.add_handler(CallbackQueryHandler(action_cancel_callback, pattern=r"^action:cancel$"))
-    app.add_handler(CallbackQueryHandler(slowtts_callback, pattern=r"^slowtts:[a-f0-9]+$"))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_drill_pdf))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(
