@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+import functools
 from datetime import datetime, time as dt_time, timedelta, timezone
 import gc
 import html
@@ -120,6 +121,40 @@ class TTLCache:
 EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
+
+# --- latency metrics (shown in /stats) + synthesized-voice cache -------------
+TIMINGS: dict[str, dict] = {}
+TTS_CACHE: dict[str, tuple[float, bytes]] = {}
+TTS_CACHE_MAX_ITEMS = 60
+TTS_CACHE_TTL_SECONDS = 3600.0
+CACHE_HITS: dict[str, int] = {"explain": 0, "tts": 0}
+
+
+def record_timing(name: str, seconds: float) -> None:
+    t = TIMINGS.get(name)
+    if t is None:
+        TIMINGS[name] = {"n": 1, "total": seconds, "last": seconds, "max": seconds}
+    else:
+        t["n"] += 1
+        t["total"] += seconds
+        t["last"] = seconds
+        if seconds > t["max"]:
+            t["max"] = seconds
+
+
+def timed_async(name: str):
+    """Decorator: record wall time of an async function under `name`."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            t0 = time.monotonic()
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                record_timing(name, time.monotonic() - t0)
+        return wrapper
+    return deco
+
 # One lock per level: generating a beginner episode no longer blocks an
 # intermediate request (and the daily broadcast can build both in parallel).
 PODCAST_LOCKS: dict[str, asyncio.Lock] = {
@@ -444,6 +479,7 @@ async def _pace_gemini_call() -> None:
         _last_gemini_call = time.monotonic()
 
 
+@timed_async("gemini")
 async def generate_with_fallback(
     contents,
     system_instruction: str,
@@ -520,6 +556,7 @@ async def synthesize_korean(text: str, voice: str = VOICE_MALE_PRIMARY) -> str:
         raise
 
 
+@timed_async("tts_voice")
 async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) -> None:
     audio_path = None
     try:
@@ -548,8 +585,19 @@ async def _synthesize_edge_mp3(
 
     Every caller (podcast turns, /tts, drill listen button)
     goes through here so the semaphore is acquired exactly once and a stalled
-    stream can never hold it forever.
+    stream can never hold it forever. Synthesized audio is cached for an hour
+    (bounded LRU) so repeated phrases skip the network round-trip entirely.
     """
+    cache_key = f"{voice}|{rate}|{pitch}|{text}"
+    now = time.monotonic()
+    hit = TTS_CACHE.get(cache_key)
+    if hit is not None:
+        created_at, cached_audio = hit
+        if cached_audio and now - created_at <= TTS_CACHE_TTL_SECONDS:
+            CACHE_HITS["tts"] += 1
+            return cached_audio
+        TTS_CACHE.pop(cache_key, None)
+
     async with AUDIO_SEMAPHORE:
         buf = io.BytesIO()
 
@@ -560,7 +608,13 @@ async def _synthesize_edge_mp3(
                     buf.write(chunk["data"])
 
         await asyncio.wait_for(_consume(), timeout=timeout)
-        return buf.getvalue()
+        audio = buf.getvalue()
+
+    if audio:
+        while len(TTS_CACHE) >= TTS_CACHE_MAX_ITEMS:
+            TTS_CACHE.pop(next(iter(TTS_CACHE)), None)
+        TTS_CACHE[cache_key] = (now, audio)
+    return audio
 
 
 async def _render_edge_audio(
@@ -784,6 +838,7 @@ def _sanitize_podcast_dialogue(podcast: MorningPodcast) -> None:
         turn.sunhi_korean = _sanitize_korean_dialogue_line(turn.sunhi_korean)
 
 
+@timed_async("podcast")
 async def get_or_create_podcast(
     user_id: int | None = None,
     force_refresh: bool = False,
@@ -927,6 +982,7 @@ async def _send_podcast_to_chat(
         )
 
 
+@timed_async("quiz")
 async def build_topik_quiz() -> TopikQuiz:
     prompt = (
         "Generate one realistic TOPIK II (intermediate level, questions 1–20 style) multiple-choice question "
@@ -1446,6 +1502,22 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "⏰ <b>Kunlik dars vaqti:</b> 08:30 KST\n"
         f"🕒 <b>Hozirgi vaqt:</b> {now_kst}"
     )
+    if TIMINGS:
+        timing_lines = ["", "⏱ <b>Timings: last / avg / max (n)</b>"]
+        for name in ("gemini", "quiz", "podcast", "drill", "voice", "tts_voice"):
+            t = TIMINGS.get(name)
+            if not t:
+                continue
+            avg = t["total"] / max(1, t["n"])
+            timing_lines.append(
+                f"• {name}: {t['last']:.2f}s / {avg:.2f}s / {t['max']:.2f}s (n={t['n']})"
+            )
+        msg += "\n" + "\n".join(timing_lines)
+    if CACHE_HITS["explain"] or CACHE_HITS["tts"]:
+        msg += (
+            f"\n♻️ Cache hits — explain: {CACHE_HITS['explain']}"
+            f" · tts: {CACHE_HITS['tts']}"
+        )
     await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
@@ -1774,6 +1846,7 @@ async def _safe_edit_drill(query, text: str, reply_markup: InlineKeyboardMarkup 
             raise
 
 
+@timed_async("drill")
 async def _process_drill_input(
     status_msg,
     context: ContextTypes.DEFAULT_TYPE,
@@ -2088,7 +2161,7 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
         try:
-            tg_file = await update.message.photo[-1].get_file()
+            tg_file = await _best_photo(update.message).get_file()
             img_bytes = bytes(await tg_file.download_as_bytearray())
             await _process_drill_input(
                 status_msg,
@@ -2115,7 +2188,7 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     audio_path = None
     try:
         async with MEDIA_SEMAPHORE:
-            tg_file = await update.message.photo[-1].get_file()
+            tg_file = await _best_photo(update.message).get_file()
             img_bytes = bytes(await tg_file.download_as_bytearray())
             contents = [
                 types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
@@ -2231,11 +2304,13 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         if not update.message.photo and update.message.text:
             plain_text = update.message.text.strip()
             if plain_text and len(plain_text) <= 500:
-                cache_key = plain_text.lower()
+                # Collapse whitespace so "  안녕하세요 " and "안녕하세요" share a cache hit.
+                cache_key = re.sub(r"\s+", " ", plain_text).strip().lower()
                 cached = EXPLAIN_CACHE.get(cache_key)
                 if cached is not None:
                     cached_at, cached_explanation, cached_tts = cached
                     if time.monotonic() - cached_at <= CACHE_TTL_SECONDS:
+                        CACHE_HITS["explain"] += 1
                         await safe_edit_html(status_msg, cached_explanation)
                         if cached_tts:
                             asyncio.create_task(
@@ -2253,7 +2328,7 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
             contents = []
             if update.message.photo:
                 photos = update.message.photo
-                photo = photos[-2] if len(photos) >= 2 else photos[-1]
+                photo = _best_photo(update.message)
                 tg_file = await context.bot.get_file(photo.file_id)
                 img_bytes = bytes(await tg_file.download_as_bytearray())
                 contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
@@ -2293,6 +2368,13 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         await status_msg.edit_text(f"Xatolik yuz berdi: {exc}")
 
 
+def _best_photo(message):
+    """Second-largest Telegram photo (big enough for OCR, far smaller upload)."""
+    photos = list(message.photo or ())
+    return photos[-2] if len(photos) >= 2 else photos[-1]
+
+
+@timed_async("voice")
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:

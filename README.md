@@ -37,7 +37,7 @@ Built with **python-telegram-bot** (`21.10` with `job-queue`), **Google GenAI** 
 
 ### Learning Features
 
-- **Text & Screenshot Analysis:** Send any Korean sentence or lesson screenshot to receive an Uzbek translation, grammar breakdown (e.g., `-거든요`, `-는 바람에`, `-다 보면`), 3–5 vocabulary items, and a background Korean pronunciation voice note (`ko-KR-HyunsuMultilingualNeural`). Plain-text queries (`<= 500` chars) are cached in memory for 1 hour (`EXPLAIN_CACHE`, max 200 entries).
+- **Text & Screenshot Analysis:** Send any Korean sentence or lesson screenshot to receive an Uzbek translation, grammar breakdown (e.g., `-거든요`, `-는 바람에`, `-다 보면`), 3–5 vocabulary items, and a background Korean pronunciation voice note (`ko-KR-HyunsuMultilingualNeural`). Plain-text queries (`<= 500` chars) are cached in memory for 1 hour (`EXPLAIN_CACHE`, max 200 entries; keys collapse whitespace so spacing variants share a hit). Synthesized voice notes are cached too (`TTS_CACHE`, 1 h, max 60 clips) so the same pronunciation skips the edge-tts call entirely.
 - **Voice Coach:** Send a Korean `.ogg` voice message (up to `3 MB`) for transcription, Uzbek feedback on grammar/particles/pronunciation, a natural native Korean rewrite, and shadowing audio.
 - **Pronunciation (`/tts`):** Text, photo (OCR via Gemini Vision with Hangul validation, 300-char cap), or interactive mode (send a message or photo after `/tts`, cancel via the inline button or `/cancel`).
 - **Personal Drill (`/drill`):** Send a vocabulary list as text, photo, or PDF (up to 8 MB, 5 pages, 6000 chars extracted); Gemini extracts up to 60 words with Uzbek translations and extra distractors. Each round has up to 20 questions with 2×2 `A/B/C/D` inline answer buttons; wrong answers are collected for a missed-word retry round, and finish buttons end the session.
@@ -118,7 +118,7 @@ flowchart LR
 | `/stop` | Public | Silent alias: sets `subscribed = FALSE` in PostgreSQL to pause 08:30 KST daily drops (upsert-safe) |
 | `/resume` | Public | Silent alias: sets `subscribed = TRUE` in PostgreSQL to re-enable daily drops |
 | `/settings` | Public | Opens the `⚙️ Settings` screen: daily-lessons toggle and Beginner / Intermediate podcast level |
-| `/stats` | Admin (`ADMIN_ID`) | Shows active subscriber count, process RSS RAM (MB), and current KST time (or prints caller ID if `ADMIN_ID=0`) |
+| `/stats` | Admin (`ADMIN_ID`) | Shows active subscriber count, process RSS RAM (MB), current KST time, per-feature timings (last/avg/max + count for gemini, quiz, podcast, drill, voice, tts_voice) and cache-hit counts (or prints caller ID if `ADMIN_ID=0`) |
 | `/broadcast` | Admin (`ADMIN_ID`) | Sends HTML text or copies the replied message to all active subscribers |
 | Bottom buttons | Public | `🎧 Podcast`, `📝 Quiz`, `🔊 Pronunciation`, `📚 Drill`, `⚙️ Settings` — routed before pending states, cooldown, or Gemini |
 | Korean Text / Photo | Public | `2.5 s` cooldown; analyzes text/image via Gemini (`EXPLAIN_CACHE` for plain text) + background pronunciation voice |
