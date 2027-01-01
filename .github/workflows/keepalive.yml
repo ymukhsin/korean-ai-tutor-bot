@@ -1,0 +1,19 @@
+name: Keepalive
+
+# Backup keep-alive for HaruSori's Render free web service (it sleeps after 15 min
+# without traffic). Primary pinger: the door-multi Cloudflare cron every 10 min.
+# GitHub may delay scheduled runs, so treat this as the second line of defence.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render health endpoint
+        run: |
+          out=$(curl -fsS -m 60 https://harusori-bot.onrender.com/health)
+          echo "health: $out"
+          test "$out" = "OK"
