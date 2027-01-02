@@ -1,9 +1,10 @@
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 import functools
 from datetime import datetime, time as dt_time, timedelta, timezone
 import gc
 import html
+import inspect
 import io
 import json
 import logging
@@ -15,7 +16,7 @@ import threading
 import time
 import uuid
 import wave
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal
 from urllib.parse import quote
 
@@ -28,11 +29,12 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     ReplyKeyboardMarkup,
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -67,12 +69,41 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)
 
-LITE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
-FLASH_BACKUP_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.8-flash"]
+LITE_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",  # TODO: replace before May 7, 2027 shutdown
+]
+FLASH_BACKUP_MODELS = ["gemini-3.6-flash", "gemini-3.8-flash"]
 FAST_MODELS = LITE_MODELS + FLASH_BACKUP_MODELS
-TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"]
+# gemini-3.1-flash-tts-preview removed (shutting down Jan 30, 2027).
+TTS_MODELS = ["gemini-2.5-flash-preview-tts"]
 MODEL_TIMEOUT_SECONDS = 10.0
 TTS_TIMEOUT_SECONDS = 35.0
+TTS_FALLBACK_TIMEOUT_SECONDS = 25.0
+MAX_USER_TEXT_CHARS = 1500
+LINK_PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
+BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def spawn_background_task(coro) -> asyncio.Task:
+    """Keep a strong reference to background tasks so Python 3.11 GC cannot drop them."""
+    task = asyncio.create_task(coro)
+    BACKGROUND_TASKS.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        BACKGROUND_TASKS.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.exception("Unhandled exception in background task", exc_info=exc)
+
+    task.add_done_callback(_on_done)
+    return task
+
+
+def _is_private_chat(update: Update) -> bool:
+    return bool(update.effective_chat and update.effective_chat.type == "private")
 
 GEMINI_PACE_LOCK = asyncio.Lock()
 GEMINI_MIN_INTERVAL = 0.85
@@ -118,15 +149,16 @@ class TTLCache:
         self._store[key] = (now + self.ttl, value)
 
 
-EXPLAIN_CACHE: dict[str, tuple[float, str, str]] = {}
+EXPLAIN_CACHE: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
 CACHE_TTL_SECONDS = 3600.0
 CACHE_MAX_ITEMS = 200
 
 # --- latency metrics (shown in /stats) + synthesized-voice cache -------------
 TIMINGS: dict[str, dict] = {}
-TTS_CACHE: dict[str, tuple[float, bytes]] = {}
-TTS_CACHE_MAX_ITEMS = 60
-TTS_CACHE_TTL_SECONDS = 3600.0
+TTS_CACHE: OrderedDict[tuple[str, str, str], tuple[float, bytes, str]] = OrderedDict()
+TTS_CACHE_MAX_ITEMS = 100
+TTS_CACHE_TTL_SECONDS = 21600.0  # 6 hours
+TTS_CACHE_MAX_BYTES = 400 * 1024  # Skip caching clips > 400 KB
 CACHE_HITS: dict[str, int] = {"explain": 0, "tts": 0}
 
 
@@ -161,7 +193,7 @@ PODCAST_LOCKS: dict[str, asyncio.Lock] = {
     "beginner": asyncio.Lock(),
     "intermediate": asyncio.Lock(),
 }
-PODCAST_CACHE = TTLCache(maxsize=4, ttl=3600)  # 60-minute level-keyed podcast cache
+PODCAST_CACHE = TTLCache(maxsize=2, ttl=3600)  # 60-minute level-keyed podcast cache (bounded for 512 MB RAM)
 RECENT_PODCAST_TOPICS: deque[str] = deque(maxlen=10)
 PODCAST_USER_COOLDOWN: dict[int, float] = {}
 PODCAST_COOLDOWN_SECONDS = 15.0
@@ -198,6 +230,19 @@ LAST_HEARTBEAT = time.monotonic()
 # turn is spoken by exactly the same voice.
 VOICE_MALE_PRIMARY = "ko-KR-HyunsuMultilingualNeural"  # InJoon
 VOICE_FEMALE_PRIMARY = "ko-KR-SunHiNeural"  # SunHi
+VOICE_MALE_BACKUP = "ko-KR-InJoonNeural"  # Backup Edge male voice
+
+# Inspect edge_tts.Communicate.__init__ once so optional kwargs never raise TypeError across versions.
+_EDGE_INIT_PARAMS = set(inspect.signature(edge_tts.Communicate.__init__).parameters.keys())
+_EDGE_RETRY_KWARGS: dict[str, object] = {}
+if "connect_timeout" in _EDGE_INIT_PARAMS:
+    _EDGE_RETRY_KWARGS["connect_timeout"] = 8
+if "receive_timeout" in _EDGE_INIT_PARAMS:
+    _EDGE_RETRY_KWARGS["receive_timeout"] = 15
+if "max_retries" in _EDGE_INIT_PARAMS:
+    _EDGE_RETRY_KWARGS["max_retries"] = 1
+if "retry_delay" in _EDGE_INIT_PARAMS:
+    _EDGE_RETRY_KWARGS["retry_delay"] = 0.5
 
 # (voice, rate, pitch) per level & speaker — applied once to a whole turn, never per sentence.
 EDGE_PODCAST_VOICE_CONFIG = {
@@ -326,9 +371,15 @@ Formatting rules:
 """
 
 
+class _ThreadedHealthServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     def _respond(self, include_body: bool) -> None:
-        if self.path == "/health" and (time.monotonic() - LAST_HEARTBEAT) > 120:
+        path = self.path.split("?", 1)[0]
+        if path == "/health" and (time.monotonic() - LAST_HEARTBEAT) > 120:
             status, body = 503, b"STALLED"
         else:
             status, body = 200, b"OK"
@@ -354,7 +405,7 @@ async def heartbeat_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def start_health_server() -> None:
     port = int(os.environ.get("PORT", 10000))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = _ThreadedHealthServer(("0.0.0.0", port), HealthHandler)
     logger.info("Health server listening on port %s", port)
     server.serve_forever()
 
@@ -415,14 +466,19 @@ async def _safe_answer(query, text: str = "", show_alert: bool = False) -> None:
         pass
 
 
-SILENT_MP3_GAP = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 13
+# Drop mismatched MPEG-1 44.1 kHz 128 kbps silent frames; clean join avoids iOS/Telegram scrubbing pops.
+SILENT_MP3_GAP = b""
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MARKDOWN_NOISE_RE = re.compile(r"[`*_#>]+")
 CONNECTOR_PROSODY_RE = re.compile(
     r"(는데|지만|거든요|잖아요|더라고요|사실|요즘|그래서)\s+(?=[가-힣A-Za-z0-9\"'“‘(])"
 )
 
 
 def format_korean_prosody(text: str) -> str:
-    cleaned = re.sub(r"\[[^\]]*\]", " ", text)
+    cleaned = _CONTROL_CHARS_RE.sub(" ", text or "")
+    cleaned = _MARKDOWN_NOISE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
     cleaned = re.sub(r"([.?!])\s*(?:\.{2,}|…)+", r"\1", cleaned)
     cleaned = re.sub(r"(?:\.{2,}|…)+\s*$", ".", cleaned)
     cleaned = cleaned.replace("~", " ").replace("…", ", ").replace("...", ", ")
@@ -434,30 +490,63 @@ def format_korean_prosody(text: str) -> str:
 
 
 def clean_for_tts(text: str) -> str:
-    cleaned = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", text.strip(), flags=re.I)
+    cleaned = re.sub(r"^(InJoon|SunHi|인준|선희)\s*:\s*", "", (text or "").strip(), flags=re.I)
     cleaned = re.sub(r"^(헐|휴|야|에이|아이고)[!?,.\s]+", "", cleaned)
     return format_korean_prosody(cleaned)
 
 
-def to_safe_html(text: str) -> str:
-    cleaned = re.sub(r"(?m)^\s*---+\s*$", "", text)
-    escaped = html.escape(cleaned)
+def _render_safe_html(raw: str) -> str:
+    cleaned = re.sub(r"(?m)^\s*---+\s*$", "", raw)
+    # Protect inline backtick code spans with placeholders before bold/italic conversion.
+    code_spans: list[str] = []
+
+    def _stash_code(match: re.Match) -> str:
+        idx = len(code_spans)
+        code_spans.append(f"<code>{html.escape(match.group(1))}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    protected = re.sub(r"`([^`]+)`", _stash_code, cleaned)
+    escaped = html.escape(protected)
     escaped = re.sub(r"(?m)^#{1,4}\s+(.+)$", r"<b>\1</b>", escaped)
     escaped = re.sub(r'(?m)^&gt;\s*["“]?(.+?)["”]?\s*$', r"<i>“\1”</i>", escaped)
     escaped = re.sub(r"(?m)^(\s*)[\*\-]\s+", r"\1• ", escaped)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
     escaped = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", escaped)
-    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
     escaped = re.sub(r"\n{3,}", "\n\n", escaped)
+    for idx, span_html in enumerate(code_spans):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", span_html)
     return escaped.strip()
 
 
+def to_safe_html(text: str, max_raw_chars: int = 3800, max_html_chars: int = 4000) -> str:
+    # Truncate raw text BEFORE markdown conversion and HTML escaping so tags are never sliced in half.
+    limit = max_raw_chars
+    raw = (text or "")[:limit]
+    rendered = _render_safe_html(raw)
+    while len(rendered) > max_html_chars and limit > 100:
+        limit = max(100, int(limit * max_html_chars / len(rendered)) - 50)
+        raw = (text or "")[:limit]
+        rendered = _render_safe_html(raw)
+    return rendered
+
+
 async def safe_edit_html(message, raw_text: str) -> None:
-    formatted = to_safe_html(raw_text)[:4000]
+    formatted = to_safe_html(raw_text, max_raw_chars=3800)
     try:
-        await message.edit_text(formatted, parse_mode=ParseMode.HTML)
-    except Exception:
-        await message.edit_text(raw_text[:4000])
+        await message.edit_text(
+            formatted,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
+    except BadRequest as exc:
+        if "Message is not modified" in str(exc):
+            return
+        logger.warning("HTML edit failed (%s); falling back to plain text.", exc)
+        await message.edit_text(
+            (raw_text or "")[:4000],
+            parse_mode=None,
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
 
 
 def get_rotated_models(models: list[str]) -> list[str]:
@@ -488,22 +577,23 @@ async def generate_with_fallback(
     temperature: float = 0.35,
     max_output_tokens: int | None = 900,
 ):
-    config_kwargs = {
-        "system_instruction": system_instruction,
-        "temperature": temperature,
-    }
-    if max_output_tokens is not None:
-        config_kwargs["max_output_tokens"] = max_output_tokens
-    if response_schema is not None:
-        config_kwargs["response_mime_type"] = "application/json"
-        config_kwargs["response_schema"] = response_schema
-
-    config = types.GenerateContentConfig(**config_kwargs)
     last_err = None
 
     for attempt_pass in range(2):
         hit_rate_limit = False
         for model_name in get_rotated_models(models):
+            config_kwargs = {
+                "system_instruction": system_instruction,
+            }
+            # gemini-3.6-flash ignores in-range sampling params and rejects out-of-range ones.
+            if model_name != "gemini-3.6-flash":
+                config_kwargs["temperature"] = temperature
+            if max_output_tokens is not None:
+                config_kwargs["max_output_tokens"] = max_output_tokens
+            if response_schema is not None:
+                config_kwargs["response_mime_type"] = "application/json"
+                config_kwargs["response_schema"] = response_schema
+            config = types.GenerateContentConfig(**config_kwargs)
             try:
                 await _pace_gemini_call()
 
@@ -539,21 +629,244 @@ async def generate_with_fallback(
     raise RuntimeError(f"Barcha modellar band: {last_err}")
 
 
-async def synthesize_korean(text: str, voice: str = VOICE_MALE_PRIMARY) -> str:
+def _write_temp_mp3(audio: bytes) -> str:
+    if not audio:
+        raise RuntimeError("TTS returned empty audio")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tmp_path = tmp.name
+    try:
+        tmp.write(audio)
+        tmp.flush()
+        tmp.close()
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise RuntimeError("TTS temp MP3 file is empty")
+        return tmp_path
+    except Exception:
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _synthesize_gtts_bytes_sync(text: str, slow: bool = False) -> bytes:
+    """Synthesize Korean MP3 bytes via gTTS using a temp file with strict cleanup."""
+    from gtts import gTTS
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tmp_path = tmp.name
     tmp.close()
     try:
-        spoken_text = format_korean_prosody(clean_for_tts(text))[:600]
-        audio = await _synthesize_edge_mp3(spoken_text, voice, rate="-4%", pitch="+0Hz", timeout=30.0)
-        if not audio:
-            raise RuntimeError("edge-tts returned empty audio")
-        with open(tmp.name, "wb") as audio_file:
-            audio_file.write(audio)
-        return tmp.name
-    except Exception:
-        if os.path.exists(tmp.name):
-            os.remove(tmp.name)
-        raise
+        tts = gTTS(text=text, lang="ko", slow=slow)
+        tts.save(tmp_path)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise RuntimeError("gTTS produced empty MP3 file")
+        with open(tmp_path, "rb") as f:
+            data = f.read()
+        if not data:
+            raise RuntimeError("gTTS read 0 bytes")
+        return data
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _log_edge_failure(voice: str, attempt: str, exc: Exception) -> None:
+    close_code = getattr(exc, "close_code", None)
+    received = getattr(exc, "received", None)
+    extra = []
+    if close_code is not None:
+        extra.append(f"close_code={close_code}")
+    if received is not None:
+        extra.append(f"received={received}")
+    extra_str = f" [{', '.join(extra)}]" if extra else ""
+    logger.warning(
+        "Edge TTS %s failed (%s)%s: %s: %s",
+        voice,
+        attempt,
+        extra_str,
+        type(exc).__name__,
+        exc,
+    )
+
+
+async def _synthesize_edge_once(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str = "+0Hz",
+    timeout: float = 15.0,
+) -> bytes:
+    """Run a single edge-tts call WITHOUT acquiring AUDIO_SEMAPHORE."""
+    buf = io.BytesIO()
+
+    async def _consume() -> None:
+        communicate = edge_tts.Communicate(
+            text,
+            voice,
+            rate=rate,
+            pitch=pitch,
+            **_EDGE_RETRY_KWARGS,
+        )
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                buf.write(chunk["data"])
+
+    await asyncio.wait_for(_consume(), timeout=timeout)
+    return buf.getvalue()
+
+
+def _tts_cache_get(cache_key: tuple[str, str, str]) -> tuple[bytes, str] | None:
+    now = time.monotonic()
+    hit = TTS_CACHE.get(cache_key)
+    if hit is None:
+        return None
+    created_at, audio, engine = hit
+    if audio and (now - created_at) <= TTS_CACHE_TTL_SECONDS:
+        TTS_CACHE.move_to_end(cache_key)
+        CACHE_HITS["tts"] += 1
+        return audio, engine
+    TTS_CACHE.pop(cache_key, None)
+    return None
+
+
+def _tts_cache_put(cache_key: tuple[str, str, str], audio: bytes, engine: str) -> None:
+    if not audio or len(audio) > TTS_CACHE_MAX_BYTES:
+        return
+    now = time.monotonic()
+    expired = [k for k, (ts, _, _) in TTS_CACHE.items() if now - ts > TTS_CACHE_TTL_SECONDS]
+    for k in expired:
+        TTS_CACHE.pop(k, None)
+    while len(TTS_CACHE) >= TTS_CACHE_MAX_ITEMS:
+        TTS_CACHE.popitem(last=False)
+    TTS_CACHE[cache_key] = (now, audio, engine)
+    TTS_CACHE.move_to_end(cache_key)
+
+
+async def _synthesize_korean_unlocked(
+    text: str,
+    voice: str = VOICE_MALE_PRIMARY,
+    rate: str = "-4%",
+    pitch: str = "+0Hz",
+    slow: bool = False,
+) -> tuple[bytes, str]:
+    """3-tier Korean TTS fallback chain. NEVER acquires AUDIO_SEMAPHORE.
+
+    Tier 1: Primary Edge TTS voice (retry once with ~0.8s jitter on transient errors).
+    Tier 2: Alternate Edge TTS voices (ko-KR-SunHiNeural, ko-KR-InJoonNeural).
+    Tier 3: Non-Microsoft free fallback via gTTS (bypasses Edge datacenter IP blocks).
+    """
+    clean_text = format_korean_prosody(clean_for_tts(text))[:300]
+    if not clean_text or not re.search(r"[가-힣]", clean_text):
+        raise ValueError("Korean Hangul text is required for TTS")
+
+    tried_voices: set[str] = set()
+    last_err: Exception | None = None
+
+    # Tier 1: Primary Edge voice (up to 2 attempts with ~0.8s jitter).
+    tried_voices.add(voice)
+    for attempt_idx in range(2):
+        try:
+            audio = await _synthesize_edge_once(clean_text, voice, rate=rate, pitch=pitch, timeout=12.0)
+            if audio:
+                engine = f"edge-tts:{voice}"
+                logger.info("TTS succeeded via %s (%d bytes)", engine, len(audio))
+                return audio, engine
+            last_err = RuntimeError(f"edge-tts {voice} returned empty audio")
+            _log_edge_failure(voice, f"primary-{attempt_idx + 1}", last_err)
+        except Exception as exc:
+            last_err = exc
+            _log_edge_failure(voice, f"primary-{attempt_idx + 1}", exc)
+        if attempt_idx == 0:
+            await asyncio.sleep(0.6 + random.uniform(0.0, 0.4))
+
+    # Tier 2: Alternate Edge voices (skip any already tried).
+    for alt_voice in (VOICE_FEMALE_PRIMARY, VOICE_MALE_BACKUP):
+        if alt_voice in tried_voices:
+            continue
+        tried_voices.add(alt_voice)
+        try:
+            audio = await _synthesize_edge_once(clean_text, alt_voice, rate=rate, pitch="+0Hz", timeout=10.0)
+            if audio:
+                engine = f"edge-tts:{alt_voice}"
+                logger.info("TTS fallback succeeded via %s (%d bytes)", engine, len(audio))
+                return audio, engine
+            last_err = RuntimeError(f"edge-tts {alt_voice} returned empty audio")
+            _log_edge_failure(alt_voice, "alt", last_err)
+        except Exception as exc:
+            last_err = exc
+            _log_edge_failure(alt_voice, "alt", exc)
+
+    # Tier 3: gTTS fallback (non-Microsoft, bypasses Render datacenter blocks).
+    try:
+        audio = await asyncio.to_thread(_synthesize_gtts_bytes_sync, clean_text, slow)
+        if audio:
+            engine = "gTTS:ko"
+            logger.info("TTS fallback succeeded via %s (%d bytes)", engine, len(audio))
+            return audio, engine
+        last_err = RuntimeError("gTTS returned empty audio")
+    except Exception as exc:
+        last_err = exc
+        logger.warning("gTTS fallback failed: %s: %s", type(exc).__name__, exc)
+
+    raise RuntimeError(f"All TTS engines failed: {last_err}")
+
+
+async def synthesize_korean_bytes(
+    text: str,
+    voice: str = VOICE_MALE_PRIMARY,
+    rate: str = "-4%",
+    pitch: str = "+0Hz",
+    slow: bool = False,
+) -> tuple[bytes, str]:
+    """Acquire AUDIO_SEMAPHORE once, check LRU+TTL cache, run 3-tier TTS with 25s cap."""
+    clean_text = format_korean_prosody(clean_for_tts(text))[:300]
+    if not clean_text or not re.search(r"[가-힣]", clean_text):
+        raise ValueError("Korean Hangul text is required for TTS")
+
+    cache_key = (clean_text, voice, f"{rate}|slow={int(slow)}")
+    cached = _tts_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    async with AUDIO_SEMAPHORE:
+        cached = _tts_cache_get(cache_key)
+        if cached is not None:
+            return cached
+        audio, engine = await asyncio.wait_for(
+            _synthesize_korean_unlocked(
+                clean_text,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                slow=slow,
+            ),
+            timeout=TTS_FALLBACK_TIMEOUT_SECONDS,
+        )
+
+    _tts_cache_put(cache_key, audio, engine)
+    return audio, engine
+
+
+async def synthesize_korean(
+    text: str,
+    voice: str = VOICE_MALE_PRIMARY,
+    rate: str = "-4%",
+    pitch: str = "+0Hz",
+    slow: bool = False,
+) -> str:
+    audio, _engine = await synthesize_korean_bytes(
+        text, voice=voice, rate=rate, pitch=pitch, slow=slow
+    )
+    return _write_temp_mp3(audio)
 
 
 @timed_async("tts_voice")
@@ -571,7 +884,10 @@ async def send_voice_background(bot, chat_id: int, tts_text: str, caption: str) 
         logger.warning("Background TTS voice delivery failed: %s", exc)
     finally:
         if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
 
 
 async def _synthesize_edge_mp3(
@@ -579,41 +895,23 @@ async def _synthesize_edge_mp3(
     voice: str,
     rate: str,
     pitch: str = "+0Hz",
-    timeout: float = 30.0,
+    timeout: float = 15.0,
 ) -> bytes:
-    """Single layer for AUDIO_SEMAPHORE + a 30s wait_for around edge-tts.
+    """Single-voice Edge TTS with AUDIO_SEMAPHORE + cache (NO gTTS mixing for podcasts)."""
+    clean_text = format_korean_prosody(text)
+    if not clean_text or not re.search(r"[가-힣]", clean_text):
+        return b""
 
-    Every caller (podcast turns, /tts, drill listen button)
-    goes through here so the semaphore is acquired exactly once and a stalled
-    stream can never hold it forever. Synthesized audio is cached for an hour
-    (bounded LRU) so repeated phrases skip the network round-trip entirely.
-    """
-    cache_key = f"{voice}|{rate}|{pitch}|{text}"
-    now = time.monotonic()
-    hit = TTS_CACHE.get(cache_key)
-    if hit is not None:
-        created_at, cached_audio = hit
-        if cached_audio and now - created_at <= TTS_CACHE_TTL_SECONDS:
-            CACHE_HITS["tts"] += 1
-            return cached_audio
-        TTS_CACHE.pop(cache_key, None)
+    cache_key = (clean_text, voice, f"{rate}|{pitch}")
+    cached = _tts_cache_get(cache_key)
+    if cached is not None and cached[1].startswith("edge-tts:"):
+        return cached[0]
 
     async with AUDIO_SEMAPHORE:
-        buf = io.BytesIO()
-
-        async def _consume() -> None:
-            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    buf.write(chunk["data"])
-
-        await asyncio.wait_for(_consume(), timeout=timeout)
-        audio = buf.getvalue()
+        audio = await _synthesize_edge_once(clean_text, voice, rate=rate, pitch=pitch, timeout=timeout)
 
     if audio:
-        while len(TTS_CACHE) >= TTS_CACHE_MAX_ITEMS:
-            TTS_CACHE.pop(next(iter(TTS_CACHE)), None)
-        TTS_CACHE[cache_key] = (now, audio)
+        _tts_cache_put(cache_key, audio, f"edge-tts:{voice}")
     return audio
 
 
@@ -625,14 +923,14 @@ async def _render_edge_audio(
 ) -> bytes:
     for attempt in range(2):
         try:
-            data = await _synthesize_edge_mp3(text, voice, rate, pitch, timeout=30.0)
+            data = await _synthesize_edge_mp3(text, voice, rate, pitch, timeout=15.0)
             if data:
                 return data
             logger.warning("Edge voice %s returned empty audio (attempt %d).", voice, attempt + 1)
         except Exception as exc:
-            logger.warning(
-                "Edge voice %s failed (attempt %d/2): %s", voice, attempt + 1, exc
-            )
+            _log_edge_failure(voice, f"podcast-{attempt + 1}", exc)
+        if attempt == 0:
+            await asyncio.sleep(0.6 + random.uniform(0.0, 0.4))
     return b""
 
 
@@ -738,26 +1036,40 @@ async def synthesize_podcast_audio(
 ) -> tuple[bytes, str]:
     try:
         wav_bytes = await _synthesize_gemini_podcast_wav(exchanges)
+        logger.info("Podcast audio succeeded via Gemini TTS (%d bytes)", len(wav_bytes))
         return wav_bytes, "harusori_podcast.wav"
     except Exception as exc:
         logger.warning("Gemini multi-speaker TTS failed (%s); falling back to edge-tts.", exc)
 
-    turn_tasks = []
+    turn_specs: list[tuple[str, bool]] = []
     for turn in exchanges:
         for is_male, raw_line in (
             (True, turn.injoon_korean),
             (False, turn.sunhi_korean),
         ):
             clean_line = format_korean_prosody(clean_for_tts(raw_line))
-            if clean_line:
-                turn_tasks.append(_render_edge_turn(clean_line, is_male, level))
+            if clean_line and re.search(r"[가-힣]", clean_line):
+                turn_specs.append((clean_line, is_male))
 
-    chunks = await asyncio.gather(*turn_tasks)
-    mp3_bytes = SILENT_MP3_GAP.join(chunk for chunk in chunks if chunk)
-    if not mp3_bytes:
+    if not turn_specs:
         raise ValueError("Podkast audiosi yaratilmadi.")
 
-    return mp3_bytes, "harusori_podcast.mp3"
+    chunks = await asyncio.gather(
+        *(_render_edge_turn(line, is_male, level) for line, is_male in turn_specs)
+    )
+    if all(chunks):
+        mp3_bytes = SILENT_MP3_GAP.join(chunks)
+        logger.info("Podcast audio succeeded via edge-tts (%d bytes, %d turns)", len(mp3_bytes), len(chunks))
+        return mp3_bytes, "harusori_podcast.mp3"
+
+    # Never mix Edge MP3 bytes with gTTS MP3 bytes: re-synthesize the ENTIRE episode via gTTS.
+    logger.warning("One or more Edge TTS podcast turns failed; falling back to full-episode gTTS.")
+    full_script = ". ".join(line for line, _ in turn_specs)
+    gtts_bytes = await asyncio.to_thread(_synthesize_gtts_bytes_sync, full_script, level == "beginner")
+    if not gtts_bytes:
+        raise ValueError("Podkast audiosi yaratilmadi.")
+    logger.info("Podcast audio fallback succeeded via gTTS (%d bytes)", len(gtts_bytes))
+    return gtts_bytes, "harusori_podcast.mp3"
 
 
 def format_podcast_html(podcast: MorningPodcast) -> str:
@@ -996,7 +1308,7 @@ async def build_topik_quiz() -> TopikQuiz:
         "and a crisp Uzbek explanation under 160 characters explaining why the answer is right."
     )
     last_err = None
-    for model_list in (FAST_MODELS, ["gemini-3.5-flash", "gemini-3.8-flash"]):
+    for model_list in (FAST_MODELS, FLASH_BACKUP_MODELS):
         try:
             res = await generate_with_fallback(
                 contents=prompt,
@@ -1122,6 +1434,12 @@ async def daily_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                             lambda: send_quiz_to_chat(context.bot, chat_id, quiz_item)
                         )
                     await asyncio.sleep(0.1)
+                except Forbidden:
+                    logger.info("Subscriber %s blocked the bot; unsubscribing.", chat_id)
+                    try:
+                        await asyncio.to_thread(set_subscription, chat_id, False)
+                    except Exception as db_exc:
+                        logger.warning("Failed to unsubscribe blocked user %s: %s", chat_id, db_exc)
                 except Exception as user_exc:
                     logger.warning("Failed sending daily drop to %s: %s", chat_id, user_exc)
 
@@ -1136,8 +1454,10 @@ async def _safe_upsert_subscriber(chat_id: int, first_name: str | None) -> None:
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_private_chat(update):
+        return
     user = update.effective_user
-    asyncio.create_task(_safe_upsert_subscriber(update.effective_chat.id, user.first_name))
+    spawn_background_task(_safe_upsert_subscriber(update.effective_chat.id, user.first_name))
 
     bot_username = context.bot.username or "HaruSoriBot"
     share_text = (
@@ -1173,14 +1493,18 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg,
         parse_mode=ParseMode.HTML,
         reply_markup=share_inline_keyboard,
+        link_preview_options=LINK_PREVIEW_OFF,
     )
     await update.message.reply_text(
         "👇 Quyidagi tugmalardan foydalaning:",
         reply_markup=MAIN_MENU_KB,
+        link_preview_options=LINK_PREVIEW_OFF,
     )
 
 
 async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_private_chat(update):
+        return
     chat_id = update.effective_chat.id
     message = update.message or (
         update.callback_query.message if update.callback_query else None
@@ -1340,11 +1664,14 @@ async def quiz_next_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await status.delete()
         except Exception:
             pass
-    except Exception as exc:
+    except Exception:
         logger.exception("Quiz next callback failed")
         if status is not None:
             try:
-                await status.edit_text(f"Xatolik yuz berdi: {exc}")
+                await status.edit_text(
+                    "⚠️ Hozircha TOPIK savolini yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+                    link_preview_options=LINK_PREVIEW_OFF,
+                )
             except Exception:
                 pass
 
@@ -1392,12 +1719,12 @@ async def drill_listen_missed_callback(update: Update, context: ContextTypes.DEF
     caption = "\n".join(caption_parts)[:1024]
 
     try:
-        audio = await _synthesize_edge_mp3(
-            format_korean_prosody(spoken)[:300],
-            VOICE_FEMALE_PRIMARY,
+        audio, _engine = await synthesize_korean_bytes(
+            spoken,
+            voice=VOICE_FEMALE_PRIMARY,
             rate="-10%",
             pitch="+0Hz",
-            timeout=30.0,
+            slow=True,
         )
         if not audio:
             raise RuntimeError("empty audio")
@@ -1407,15 +1734,18 @@ async def drill_listen_missed_callback(update: Update, context: ContextTypes.DEF
             caption=caption,
             parse_mode=ParseMode.HTML,
         )
-    except Exception as exc:
-        logger.warning("Drill listen-missed TTS failed for %s: %s", chat_id, exc)
+    except Exception:
+        logger.exception("Drill listen-missed TTS failed for %s", chat_id)
         await context.bot.send_message(
             chat_id=chat_id,
-            text="⚠️ Audio yaratib bo'lmadi. Iltimos, qayta urinib ko'ring.",
+            text="⚠️ Hozircha talaffuz yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
         )
 
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if ADMIN_ID == 0 or update.effective_user.id != ADMIN_ID:
+    if not _is_private_chat(update):
+        return
+    if ADMIN_ID <= 0 or update.effective_user.id != ADMIN_ID:
         return
 
     replied = update.message.reply_to_message
@@ -1427,6 +1757,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "• Istalgan xabarga (matn, rasm, audio) <b>reply</b> qilib <code>/broadcast</code> yozing, yoki\n"
             "• <code>/broadcast Yangilik matni...</code> ko'rinishida yuboring.",
             parse_mode=ParseMode.HTML,
+            link_preview_options=LINK_PREVIEW_OFF,
         )
         return
 
@@ -1440,32 +1771,68 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
     sent = 0
     failed = 0
+    unsubscribed = 0
+
+    async def _send_one(target_id: int) -> None:
+        if replied:
+            await context.bot.copy_message(
+                chat_id=target_id,
+                from_chat_id=update.effective_chat.id,
+                message_id=replied.message_id,
+            )
+            return
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=raw_text[:4096],
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LINK_PREVIEW_OFF,
+            )
+        except BadRequest as parse_exc:
+            if "can't parse entities" in str(parse_exc).lower():
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text=raw_text[:4096],
+                    parse_mode=None,
+                    link_preview_options=LINK_PREVIEW_OFF,
+                )
+            else:
+                raise
 
     for chat_id in subscribers:
         try:
-            if replied:
-                await context.bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=update.effective_chat.id,
-                    message_id=replied.message_id,
-                )
-            else:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=to_safe_html(raw_text),
-                    parse_mode=ParseMode.HTML,
-                )
+            try:
+                await _send_one(chat_id)
+            except RetryAfter as retry_exc:
+                wait_sec = min(float(retry_exc.retry_after) + 1.0, 30.0)
+                logger.warning("Broadcast RetryAfter; sleeping %.1fs...", wait_sec)
+                await asyncio.sleep(wait_sec)
+                await _send_one(chat_id)
             sent += 1
             await asyncio.sleep(0.1)
+        except Forbidden:
+            failed += 1
+            unsubscribed += 1
+            logger.info("Broadcast user %s blocked bot; unsubscribing.", chat_id)
+            try:
+                await asyncio.to_thread(set_subscription, chat_id, False)
+            except Exception as db_exc:
+                logger.warning("Failed to unsubscribe %s: %s", chat_id, db_exc)
         except Exception as exc:
             failed += 1
             logger.warning("Broadcast failed for %s: %s", chat_id, exc)
 
-    await status.edit_text(
+    summary = (
         f"✅ <b>Broadcast yakunlandi!</b>\n\n"
         f"📨 <b>Yuborildi:</b> {sent} ta\n"
-        f"⚠️ <b>Yetib bormadi:</b> {failed} ta",
+        f"⚠️ <b>Yetib bormadi:</b> {failed} ta"
+    )
+    if unsubscribed:
+        summary += f"\n🔕 <b>O'chirildi (bloklagan):</b> {unsubscribed} ta"
+    await status.edit_text(
+        summary,
         parse_mode=ParseMode.HTML,
+        link_preview_options=LINK_PREVIEW_OFF,
     )
 
 
@@ -1475,20 +1842,17 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Yoki pastdagi tugmalardan foydalaning: Podcast · Quiz · Drill · Pronunciation · Settings.\n\n"
         "💬 <b>Savol va aloqa:</b> @harusori_support_bot"
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        msg,
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LINK_PREVIEW_OFF,
+    )
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
-    if ADMIN_ID == 0:
-        await update.message.reply_text(
-            f"🔑 Sizning Telegram ID: <code>{user_id}</code>\n"
-            "Uni Render → <b>Environment</b> bo'limiga <code>ADMIN_ID</code> nomi bilan qo'shing.",
-            parse_mode=ParseMode.HTML,
-        )
+    if not _is_private_chat(update):
         return
-
-    if user_id != ADMIN_ID:
+    if ADMIN_ID <= 0 or update.effective_user.id != ADMIN_ID:
         return
 
     subscribers = await asyncio.to_thread(get_active_subscribers)
@@ -1522,6 +1886,8 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_private_chat(update):
+        return
     await asyncio.to_thread(set_subscription, update.effective_chat.id, False)
     await update.message.reply_text(
         "Kunlik podkast va testlar to'xtatildi. Qayta yoqish uchun /resume yozing."
@@ -1529,6 +1895,8 @@ async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_private_chat(update):
+        return
     user = update.effective_user
     await asyncio.to_thread(upsert_subscriber, update.effective_chat.id, user.first_name)
     await update.message.reply_text("Kunlik podkast va testlar qayta yoqildi! 🔥")
@@ -1569,10 +1937,13 @@ async def _deliver_podcast(
             )
         except Exception:
             pass
-    except Exception as exc:
+    except Exception:
         logger.exception("Podcast delivery failed")
         try:
-            await status_msg.edit_text(f"Xatolik yuz berdi: {exc}")
+            await status_msg.edit_text(
+                "⚠️ Hozircha podkast yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+                link_preview_options=LINK_PREVIEW_OFF,
+            )
         except Exception:
             pass
 
@@ -1853,19 +2224,19 @@ async def _process_drill_input(
     contents,
 ) -> None:
     try:
-        async with MEDIA_SEMAPHORE:
-            response = await generate_with_fallback(
-                contents=contents,
-                system_instruction="You extract Korean vocabulary and Uzbek translations into strict JSON only.",
-                models=FAST_MODELS,
-                temperature=0.2,
-                max_output_tokens=None,
-            )
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction="You extract Korean vocabulary and Uzbek translations into strict JSON only.",
+            models=FAST_MODELS,
+            temperature=0.2,
+            max_output_tokens=None,
+        )
 
         words, distractors = _parse_drill_json(response.text or "")
         if not words:
             await status_msg.edit_text(
-                "⚠️ Koreyscha so'zlar topilmadi. Iltimos, aniqroq ro'yxat, rasm yoki PDF yuboring."
+                "⚠️ Koreyscha so'zlar topilmadi. Iltimos, aniqroq ro'yxat, rasm yoki PDF yuboring.",
+                link_preview_options=LINK_PREVIEW_OFF,
             )
             return
 
@@ -1876,10 +2247,14 @@ async def _process_drill_input(
             preview_text,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
+            link_preview_options=LINK_PREVIEW_OFF,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Error processing drill input")
-        await status_msg.edit_text(f"⚠️ So'zlarni ajratishda xatolik yuz berdi: {exc}")
+        await status_msg.edit_text(
+            "⚠️ So'zlarni ajratishda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
 
 
 async def drill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1928,20 +2303,27 @@ async def handle_drill_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
+    pdf_bytes = None
     try:
-        tg_file = await doc.get_file()
-        pdf_bytes = bytes(await tg_file.download_as_bytearray())
+        async with MEDIA_SEMAPHORE:
+            tg_file = await doc.get_file()
+            pdf_bytes = bytes(await tg_file.download_as_bytearray())
         if len(pdf_bytes) > MAX_DRILL_PDF_BYTES:
             await status_msg.edit_text(
-                "⚠️ PDF fayl juda katta (maksimal 8 MB). Iltimos, kichikroq fayl yoki skrinshot yuboring."
+                "⚠️ PDF fayl juda katta (maksimal 8 MB). Iltimos, kichikroq fayl yoki skrinshot yuboring.",
+                link_preview_options=LINK_PREVIEW_OFF,
             )
             return
 
         extracted_text = await asyncio.to_thread(_extract_pdf_text_sync, pdf_bytes)
+        del pdf_bytes
+        pdf_bytes = None
+        await asyncio.to_thread(gc.collect)
         if len(re.findall(r"[가-힣]", extracted_text)) < 10:
             await status_msg.edit_text(
                 "⚠️ Bu PDF skanerlangan/rasm ko'rinishida bo'lishi mumkin. "
-                "Iltimos, sahifaning skrinshotini yoki rasmini (foto) yuboring."
+                "Iltimos, sahifaning skrinshotini yoki rasmini (foto) yuboring.",
+                link_preview_options=LINK_PREVIEW_OFF,
             )
             return
 
@@ -1950,9 +2332,15 @@ async def handle_drill_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             context,
             [DRILL_EXTRACT_PROMPT, extracted_text],
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Error processing drill PDF")
-        await status_msg.edit_text(f"⚠️ PDF o'qishda xatolik yuz berdi: {exc}")
+        await status_msg.edit_text(
+            "⚠️ PDF o'qishda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
+    finally:
+        if pdf_bytes is not None:
+            del pdf_bytes
 
 
 async def drill_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2105,12 +2493,18 @@ async def _send_tts_voice(message, user_id: int, text: str, no_hangul_msg: str) 
                 voice=audio_file,
                 caption=f"🔊 {spoken}"[:1024],
             )
-    except Exception as exc:
+    except Exception:
         logger.exception("TTS command failed")
-        await message.reply_text(f"Talaffuz yaratishda xatolik: {exc}")
+        await message.reply_text(
+            "⚠️ Hozircha talaffuz yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
     finally:
         if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
 
 
 async def _prompt_tts_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2153,24 +2547,51 @@ async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+
+    # Ignore follow-up photos from a /drill album so photos #2 and #3 do not leak into normal chat.
+    mgid = update.message.media_group_id
+    if mgid:
+        last_drill_mgid = context.user_data.get("drill_media_group_id")
+        last_drill_ts = context.user_data.get("drill_media_group_ts", 0.0)
+        if last_drill_mgid == mgid and (time.monotonic() - last_drill_ts) < 30.0:
+            raise ApplicationHandlerStop
+
     if context.user_data.pop("awaiting_drill", False):
+        if mgid:
+            context.user_data["drill_media_group_id"] = mgid
+            context.user_data["drill_media_group_ts"] = time.monotonic()
+
         wait = check_cooldown(update.effective_user.id)
         if wait > 0:
             await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
             raise ApplicationHandlerStop
 
         status_msg = await update.message.reply_text("⏳ So'zlar ajratilmoqda va tarjima qilinmoqda...")
+        img_bytes = None
         try:
-            tg_file = await _best_photo(update.message).get_file()
-            img_bytes = bytes(await tg_file.download_as_bytearray())
+            async with MEDIA_SEMAPHORE:
+                tg_file = await _best_photo(update.message).get_file()
+                img_bytes = bytes(await tg_file.download_as_bytearray())
+            part = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
+            del img_bytes
+            img_bytes = None
             await _process_drill_input(
                 status_msg,
                 context,
-                [types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"), DRILL_EXTRACT_PROMPT],
+                [part, DRILL_EXTRACT_PROMPT],
             )
-        except Exception as exc:
+            await asyncio.to_thread(gc.collect)
+        except Exception:
             logger.exception("Error downloading drill photo")
-            await status_msg.edit_text(f"⚠️ Rasmni o'qishda xatolik yuz berdi: {exc}")
+            await status_msg.edit_text(
+                "⚠️ Rasmni o'qishda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+                link_preview_options=LINK_PREVIEW_OFF,
+            )
+        finally:
+            if img_bytes is not None:
+                del img_bytes
         raise ApplicationHandlerStop
 
     caption = (update.message.caption or "").strip()
@@ -2186,26 +2607,32 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     status_msg = await update.message.reply_text("🔍 Rasmdagi koreyscha matn o'qilmoqda...")
     audio_path = None
+    img_bytes = None
     try:
         async with MEDIA_SEMAPHORE:
             tg_file = await _best_photo(update.message).get_file()
             img_bytes = bytes(await tg_file.download_as_bytearray())
-            contents = [
-                types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
-                "Extract only the visible Korean Hangul text from this image accurately. "
-                "Return ONLY the Korean text with no extra explanation, no romanization, and no translation.",
-            ]
-            response = await generate_with_fallback(
-                contents=contents,
-                system_instruction="You are a precise Korean OCR extractor. Return ONLY the Korean text.",
-                models=FAST_MODELS,
-                temperature=0.1,
-                max_output_tokens=400,
-            )
+        contents = [
+            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+            "Extract only the visible Korean Hangul text from this image accurately. "
+            "Return ONLY the Korean text with no extra explanation, no romanization, and no translation.",
+        ]
+        del img_bytes
+        img_bytes = None
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction="You are a precise Korean OCR extractor. Return ONLY the Korean text.",
+            models=FAST_MODELS,
+            temperature=0.1,
+            max_output_tokens=400,
+        )
 
         extracted_text = (response.text or "").strip()
         if not re.search(r"[가-힣]", extracted_text):
-            await status_msg.edit_text("⚠️ Rasmda koreyscha matn topilmadi.")
+            await status_msg.edit_text(
+                "⚠️ Rasmda koreyscha matn topilmadi.",
+                link_preview_options=LINK_PREVIEW_OFF,
+            )
             raise ApplicationHandlerStop
 
         spoken = extracted_text[:300]
@@ -2221,12 +2648,21 @@ async def handle_tts_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             pass
     except ApplicationHandlerStop:
         raise
-    except Exception as exc:
+    except Exception:
         logger.exception("Error processing TTS photo")
-        await status_msg.edit_text(f"Rasmni ovozga aylantirishda xatolik: {exc}")
+        await status_msg.edit_text(
+            "⚠️ Hozircha talaffuz yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
     finally:
+        if img_bytes is not None:
+            del img_bytes
         if audio_path and os.path.exists(audio_path):
-            os.remove(audio_path)
+            try:
+                os.remove(audio_path)
+            except OSError:
+                pass
+        await asyncio.to_thread(gc.collect)
 
     raise ApplicationHandlerStop
 
@@ -2242,9 +2678,12 @@ async def quiz_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         quiz = await build_topik_quiz()
         await send_quiz_to_chat(context.bot, update.effective_chat.id, quiz)
         await status.delete()
-    except Exception as exc:
+    except Exception:
         logger.exception("Quiz command failed")
-        await status.edit_text(f"Xatolik yuz berdi: {exc}")
+        await status.edit_text(
+            "⚠️ Hozircha TOPIK savolini yaratib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
 
 
 async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2292,6 +2731,14 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    if not update.message.photo and update.message.text and len(update.message.text.strip()) > MAX_USER_TEXT_CHARS:
+        await update.message.reply_text(
+            f"⚠️ Matn juda uzun (maksimal {MAX_USER_TEXT_CHARS} ta belgi). "
+            "Iltimos, qisqaroq qism yuboring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
+        return
+
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
@@ -2299,6 +2746,7 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
 
     status_msg = await update.message.reply_text("⚡ Tahlil qilinmoqda...")
 
+    img_bytes = None
     try:
         cache_key = None
         if not update.message.photo and update.message.text:
@@ -2310,10 +2758,11 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                 if cached is not None:
                     cached_at, cached_explanation, cached_tts = cached
                     if time.monotonic() - cached_at <= CACHE_TTL_SECONDS:
+                        EXPLAIN_CACHE.move_to_end(cache_key)
                         CACHE_HITS["explain"] += 1
                         await safe_edit_html(status_msg, cached_explanation)
                         if cached_tts:
-                            asyncio.create_task(
+                            spawn_background_task(
                                 send_voice_background(
                                     context.bot,
                                     update.effective_chat.id,
@@ -2324,37 +2773,39 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                         return
                     EXPLAIN_CACHE.pop(cache_key, None)
 
-        async with MEDIA_SEMAPHORE:
-            contents = []
-            if update.message.photo:
-                photos = update.message.photo
+        contents = []
+        if update.message.photo:
+            async with MEDIA_SEMAPHORE:
                 photo = _best_photo(update.message)
                 tg_file = await context.bot.get_file(photo.file_id)
                 img_bytes = bytes(await tg_file.download_as_bytearray())
-                contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-                caption = update.message.caption or "Ushbu rasmdagi koreyscha matnni tahlil qiling."
-                contents.append(caption)
-            elif update.message.text:
-                contents.append(update.message.text)
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+            del img_bytes
+            img_bytes = None
+            caption = update.message.caption or "Ushbu rasmdagi koreyscha matnni tahlil qiling."
+            contents.append(caption)
+        elif update.message.text:
+            contents.append(update.message.text)
 
-            response = await generate_with_fallback(
-                contents=contents,
-                system_instruction=EXPLAIN_PROMPT,
-                models=FAST_MODELS,
-                temperature=0.3,
-                max_output_tokens=750,
-            )
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction=EXPLAIN_PROMPT,
+            models=FAST_MODELS,
+            temperature=0.3,
+            max_output_tokens=750,
+        )
 
         explanation, tts_text = parse_reply_and_tts(response.text or "")
         if cache_key and explanation:
-            if cache_key not in EXPLAIN_CACHE and len(EXPLAIN_CACHE) >= CACHE_MAX_ITEMS:
-                EXPLAIN_CACHE.pop(next(iter(EXPLAIN_CACHE)), None)
+            while len(EXPLAIN_CACHE) >= CACHE_MAX_ITEMS and cache_key not in EXPLAIN_CACHE:
+                EXPLAIN_CACHE.popitem(last=False)
             EXPLAIN_CACHE[cache_key] = (time.monotonic(), explanation, tts_text)
+            EXPLAIN_CACHE.move_to_end(cache_key)
 
         await safe_edit_html(status_msg, explanation)
 
         if tts_text:
-            asyncio.create_task(
+            spawn_background_task(
                 send_voice_background(
                     context.bot,
                     update.effective_chat.id,
@@ -2363,9 +2814,16 @@ async def handle_text_or_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
             )
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Error processing text/photo")
-        await status_msg.edit_text(f"Xatolik yuz berdi: {exc}")
+        await status_msg.edit_text(
+            "⚠️ Hozircha javob tayyorlab bo'lmadi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
+    finally:
+        if img_bytes is not None:
+            del img_bytes
+            await asyncio.to_thread(gc.collect)
 
 
 def _best_photo(message):
@@ -2376,6 +2834,9 @@ def _best_photo(message):
 
 @timed_async("voice")
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["awaiting_tts"] = False
+    context.user_data["awaiting_drill"] = False
+
     wait = check_cooldown(update.effective_user.id)
     if wait > 0:
         await update.message.reply_text(f"Biroz kuting ({wait:.1f} soniya)...")
@@ -2383,34 +2844,40 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     voice = update.message.voice
     if voice.file_size and voice.file_size > MAX_VOICE_BYTES:
-        await update.message.reply_text("Ovozli xabar juda uzun (maksimal 3 MB / ~10 daqiqa).")
+        await update.message.reply_text(
+            "Ovozli xabar juda uzun (maksimal 3 MB / ~10 daqiqa).",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
         return
 
     status_msg = await update.message.reply_text("🎙 Tinglanmoqda...")
 
+    audio_bytes = None
     try:
         async with MEDIA_SEMAPHORE:
             tg_file = await context.bot.get_file(voice.file_id)
             audio_bytes = bytes(await tg_file.download_as_bytearray())
 
-            contents = [
-                types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
-                "Foydalanuvchining koreyscha nutqini tahlil qiling va tabiiy koreyscha variantni bering.",
-            ]
+        contents = [
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"),
+            "Foydalanuvchining koreyscha nutqini tahlil qiling va tabiiy koreyscha variantni bering.",
+        ]
+        del audio_bytes
+        audio_bytes = None
 
-            response = await generate_with_fallback(
-                contents=contents,
-                system_instruction=VOICE_COACH_PROMPT,
-                models=FAST_MODELS,
-                temperature=0.3,
-                max_output_tokens=750,
-            )
+        response = await generate_with_fallback(
+            contents=contents,
+            system_instruction=VOICE_COACH_PROMPT,
+            models=FAST_MODELS,
+            temperature=0.3,
+            max_output_tokens=750,
+        )
 
         feedback, tts_text = parse_reply_and_tts(response.text or "")
         await safe_edit_html(status_msg, feedback)
 
         if tts_text:
-            asyncio.create_task(
+            spawn_background_task(
                 send_voice_background(
                     context.bot,
                     update.effective_chat.id,
@@ -2419,9 +2886,16 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 )
             )
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Error processing voice message")
-        await status_msg.edit_text(f"Ovozni tahlil qilishda xatolik: {exc}")
+        await status_msg.edit_text(
+            "⚠️ Ovozni tahlil qilishda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.",
+            link_preview_options=LINK_PREVIEW_OFF,
+        )
+    finally:
+        if audio_bytes is not None:
+            del audio_bytes
+        await asyncio.to_thread(gc.collect)
 
 
 async def post_init(application: Application) -> None:

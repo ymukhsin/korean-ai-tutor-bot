@@ -1,27 +1,65 @@
+from contextlib import contextmanager
 import logging
 import os
+import threading
 import time
 
 import psycopg
+
+try:
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover - fallback when pool extra is absent
+    ConnectionPool = None
 
 logger = logging.getLogger(__name__)
 
 VALID_PODCAST_LEVELS = ("beginner", "intermediate")
 DEFAULT_PODCAST_LEVEL = "intermediate"
 
+_POOL = None
+_POOL_LOCK = threading.Lock()
 
+
+def _get_pool():
+    global _POOL
+    if ConnectionPool is None:
+        return None
+    if _POOL is not None:
+        return _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ConnectionPool(
+                conninfo=os.environ["DATABASE_URL"],
+                min_size=1,
+                max_size=5,
+                timeout=5.0,
+                kwargs={"autocommit": True, "connect_timeout": 5},
+                open=True,
+            )
+    return _POOL
+
+
+@contextmanager
 def _get_conn():
-    return psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, connect_timeout=10)
+    pool = _get_pool()
+    if pool is not None:
+        with pool.connection(timeout=5.0) as conn:
+            yield conn
+        return
+    with psycopg.connect(
+        os.environ["DATABASE_URL"], autocommit=True, connect_timeout=5
+    ) as conn:
+        yield conn
 
 
-def _run_with_retry(fn, retries: int = 5):
+def _run_with_retry(fn, retries: int = 3):
     for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as exc:
             if attempt == retries:
                 raise
-            delay = min(1.5 * attempt, 5.0)
+            delay = min(0.8 * attempt, 2.0)
             logger.warning(
                 "Database operation failed (attempt %d/%d): %s. Retrying in %.1fs...",
                 attempt,
